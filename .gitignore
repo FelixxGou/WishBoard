@@ -1,0 +1,42 @@
+# Environment files and credentials
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*api_key*
+*api-key*
+*credentials*
+*secrets*
+
+# Local project paths, EDA projects and exports
+*.local
+*.local.*
+/local/
+/projects/
+*.eprj
+*.eprj2
+*.eprj3
+*.esch2
+*.epcb2
+*.epan2
+*.ecfg
+*.evar
+*.epro
+*.epro2
+*.enet
+*.elib
+*.gerber
+*.gbr
+*.drl
+/output/
+/outputs/
+/artifacts/
+/build/
+/dist/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
