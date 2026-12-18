@@ -6,7 +6,7 @@ license: MIT
 
 # EDA 硬件设计
 
-目标是用自然语言驱动嘉立创 EDA 专业版，覆盖需求澄清、任务规划、器件选型、原理图、PCB Layout、校验和交付。本骨架提供工程探测。
+本 Skill 提供嘉立创 EDA 专业版工程探测和原理图网表语义校验。
 
 ## 工程探测
 
@@ -15,6 +15,12 @@ license: MIT
 3. 按退出码和 JSON 的 `ok` 判断探测是否成功。报告版本和图页，失败时报告具体错误。
 
 查 CLI 命令和扩展 API 签名时读取 [API 速查](references/api-quickref.md)。
+
+## 网表校验
+
+1. 读取[网表校验指南](references/netlist-check.md)，将用户的连接要求整理为 JSON。用同一导出范围的完整器件位号，以及待核对的网络端点和 NC 引脚，请用户确认需求书。
+2. 取得覆盖所需图页的原理图 `.enet` 导出文件。运行 `python scripts/netlist_check.py --requirements "<需求书路径>" --netlist "<网表路径>"`。
+3. 根据退出码和 JSON 报告位号与数量差异、引脚的预期和实际网络，以及无法核对的输入。跨页网络的端点写在同一个网络下。
 
 ## 后续阶段的约束
 
