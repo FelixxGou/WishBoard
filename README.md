@@ -1,9 +1,9 @@
 # WishBoard
-一个由大模型驱动的硬件设计 Agent：用户用自然语言描述需求，系统通过对话澄清需求，生成结构化任务列表，驱动嘉立创EDA专业版完成器件选型、原理图绘制、PCB Layout，并在每个环节执行机器校验与人工复核，最终交付可生产文件。
+面向 Codex 的嘉立创 EDA 专业版硬件设计 Skill，支持自然语言需求澄清、工程探测和原理图网表语义校验。
 
 ## Skill 骨架
 
-各客户端均从 [skills/eda-hardware-design/SKILL.md](skills/eda-hardware-design/SKILL.md) 所在目录安装 Skill，并保留相对目录结构。本版支持硬件需求澄清、EDA 探测和原理图网表语义校验。
+各客户端均从 [skills/eda-hardware-design/SKILL.md](skills/eda-hardware-design/SKILL.md) 所在目录安装 Skill，并保留相对目录结构。
 
 > This skill should be used when the user wants to design a circuit board, turn a hardware idea into testable requirements (硬件需求澄清、设计需求书), or use 嘉立创EDA、立创EDA or EasyEDA Pro for 原理图、PCB、布线、网表、DRC、ERC、选型、BOM or project inspection.
 
