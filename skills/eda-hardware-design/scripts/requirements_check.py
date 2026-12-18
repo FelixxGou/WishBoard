@@ -56,6 +56,11 @@ def check_text(value, location, issues):
         issues.append(f"{location} needs a concrete value")
 
 
+def fingerprint(data):
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def check_brief(brief):
     check_fields(brief, BRIEF_FIELDS, "Design brief")
     issues = []
@@ -92,8 +97,7 @@ def check_brief(brief):
         "open_questions": questions,
     }
     if result["ok"]:
-        canonical = json.dumps(brief, sort_keys=True, separators=(",", ":"))
-        result["brief_sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        result["brief_sha256"] = fingerprint(brief)
     return result
 
 

@@ -1,5 +1,5 @@
 # WishBoard
-面向 Codex 的嘉立创 EDA 专业版硬件设计 Skill，支持自然语言需求澄清、任务规划与批准、工程探测和原理图网表语义校验。
+面向 Codex 的嘉立创 EDA 专业版硬件设计 Skill，支持自然语言需求澄清、任务规划与批准、器件选型与初版 BOM、工程探测和原理图网表语义校验。
 
 参与开发请先阅读 [开发约定](AGENTS.md)。换电脑或接续开发时，查看 [开发交接](HANDOFF.md) 中的进度、复测命令和待验收项。
 
@@ -48,6 +48,24 @@ python skills/eda-hardware-design/scripts/task_check.py --requirements "<设计�
 电子吧唧实测中，首次计划覆盖 7 条需求。增加裸芯片约束并确认后，Skill 重新校验了覆盖 8 条需求的计划，等待用户另行批准，未提前选型。需求书确认、任务列表批准和交付签字分别进行。
 
 本次优化后用上述两轮输入回放，脚本均能拦截规划阶段改写的需求书。运行 `python -B -m unittest discover -s tests -v` 可复测版本一致性和整板依赖。新版对话体验、整板任务拆解与批准后的实际执行尚未在独立会话中实机验证。
+
+## 器件选型与初版 BOM（未测试）
+
+**真实项目全流程未测试。** 尚未用用户提供的实际清单、规格书和报价完成从选型对话到 BOM 导出的验收。
+
+可以直接提供型号、旧 BOM、规格书或报价，说明哪些必须沿用、哪些仅供参考。例如「U1 必须用我指定的芯片，屏幕自购，其余按已批准的任务选型，按两套汇总」。Skill 会整理候选与依据。指定料冲突时会列出差异，等待你裁决。
+
+使用 Python 3.10+ 标准库。查库需要桌面客户端，支持 `--eda`。用精确查询快照校验商城料，非商城件可离线整理。选型和文件格式见[选型指南](skills/eda-hardware-design/references/part-selection.md)和[选型模板](skills/eda-hardware-design/assets/selection.template.json)。
+
+```shell
+python skills/eda-hardware-design/scripts/part_search.py --keyword ESP32-S3 --limit 5
+python skills/eda-hardware-design/scripts/part_search.py --lcsc C1523 C2913192 --output "<新查库结果路径>"
+python skills/eda-hardware-design/scripts/bom.py --requirements "<已确认需求书>" --plan "<已批准任务>" --selection "<选型文件>" --catalog "<查库结果路径>" --provided "<指定料 CSV>" --csv "<新 BOM 路径>"
+```
+
+`--provided` 可选，用于按位号锁定指定料。BOM 默认输出 JSON，支持另存 CSV。缺价时不计算整单总价，库存不足会告警。查库不提供实时采购承诺，价格和库存需另附带日期与来源的资料。结果用于设计复核，不下单、不修改工程。
+
+已有局部验证记录。在 Windows、Python 3.11、嘉立创 EDA 专业版 V4.1.128 上核对了关键词搜索和两个 C 编号的精确查询，并用真实查询结果与模拟定制件检查了数量合并、JSON 和 CSV 导出。
 
 ## EDA 探测
 

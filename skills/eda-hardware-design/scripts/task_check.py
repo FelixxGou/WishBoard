@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import sys
 
-from requirements_check import check_brief, check_fields, check_text, read_json
+from requirements_check import check_brief, check_fields, check_text, fingerprint, read_json
 
 
 TASK_FIELDS = {
@@ -159,6 +159,7 @@ def check_plan(brief, plan):
     return {
         "ok": not issues,
         "brief_sha256": digest,
+        "plan_sha256": fingerprint(plan) if not issues else None,
         "issues": issues,
         "omitted_preferences": omitted_preferences,
         "waves": waves,

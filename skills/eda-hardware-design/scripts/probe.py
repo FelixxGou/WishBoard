@@ -128,8 +128,19 @@ def run_cli(executable, command, timeout):
     return payload.get("value")
 
 
-def probe(executable, project, timeout):
-    project_path = project.as_posix() if project is not None else None
+def find_eda(eda):
+    if eda:
+        executable = shutil.which(str(Path(eda).expanduser()))
+        if executable is None:
+            raise ProbeError(f"Could not find the EDA executable specified by --eda: {eda}")
+    else:
+        executable = shutil.which("lceda-pro") or shutil.which("easyeda-pro")
+        if executable is None:
+            raise ProbeError("Add lceda-pro or easyeda-pro to PATH, or pass its path with --eda.")
+    return executable
+
+
+def invoke_headless(executable, code, parameters, timeout, project_path=None):
     open_command = ["open", "--headless", "true"]
     if project_path:
         open_command.extend(["--path", project_path])
@@ -140,27 +151,12 @@ def probe(executable, project, timeout):
 
     failure = None
     try:
-        local_uuid = None
-        if project is not None:
-            # A folder-format project is identified by its directory.
-            location = project.parent if project.suffix.lower() == ".eprj3" else project
-            local_uuid = hashlib.sha256(str(location).encode("utf-8")).hexdigest()
-        parameters = json.dumps(
-            {"path": project_path, "localUuid": local_uuid, "readyTimeout": timeout * 1000}
-        )
-        result = run_cli(
+        return run_cli(
             executable,
-            ["invoke", "--session", session_id, "--code", PROBE_CODE,
-             "--args", parameters, "--timeout", str((timeout + 5) * 1000)],
+            ["invoke", "--session", session_id, "--code", code,
+             "--args", json.dumps(parameters), "--timeout", str((timeout + 5) * 1000)],
             timeout + 10,
         )
-        if not isinstance(result, dict) or not isinstance(result.get("version"), str):
-            raise ProbeError("EDA CLI invoke did not return an editor version.")
-        if not result["version"].strip() or not isinstance(result.get("pages"), list):
-            raise ProbeError("EDA CLI invoke returned incomplete probe data.")
-        if project_path and not isinstance(result.get("project"), dict):
-            raise ProbeError("EDA CLI invoke did not return the opened project.")
-        return {"ok": True, **result}
     except ProbeError as exc:
         failure = exc
         raise
@@ -168,9 +164,27 @@ def probe(executable, project, timeout):
         try:
             run_cli(executable, ["session", "close", "--session", session_id, "--destroy"], timeout)
         except ProbeError as exc:
-            detail = f"Could not close probe session {session_id}: {exc}"
+            detail = f"Could not close EDA session {session_id}: {exc}"
             message = f"{failure} {detail}" if failure else detail
             raise ProbeError(message) from exc
+
+
+def probe(executable, project, timeout):
+    project_path = project.as_posix() if project is not None else None
+    local_uuid = None
+    if project is not None:
+        # A folder-format project is identified by its directory.
+        location = project.parent if project.suffix.lower() == ".eprj3" else project
+        local_uuid = hashlib.sha256(str(location).encode("utf-8")).hexdigest()
+    parameters = {"path": project_path, "localUuid": local_uuid, "readyTimeout": timeout * 1000}
+    result = invoke_headless(executable, PROBE_CODE, parameters, timeout, project_path)
+    if not isinstance(result, dict) or not isinstance(result.get("version"), str):
+        raise ProbeError("EDA CLI invoke did not return an editor version.")
+    if not result["version"].strip() or not isinstance(result.get("pages"), list):
+        raise ProbeError("EDA CLI invoke returned incomplete probe data.")
+    if project_path and not isinstance(result.get("project"), dict):
+        raise ProbeError("EDA CLI invoke did not return the opened project.")
+    return {"ok": True, **result}
 
 
 def main(argv=None):
@@ -191,15 +205,7 @@ def main(argv=None):
                 raise ProbeError(f"Project file does not exist: {project}")
             if project.suffix.lower() not in {".eprj", ".eprj2", ".eprj3"}:
                 raise ProbeError("Choose a local .eprj, .eprj2, or .eprj3 project file.")
-        if args.eda:
-            executable = shutil.which(str(Path(args.eda).expanduser()))
-            if executable is None:
-                raise ProbeError(f"Could not find the EDA executable specified by --eda: {args.eda}")
-        else:
-            executable = shutil.which("lceda-pro") or shutil.which("easyeda-pro")
-            if executable is None:
-                raise ProbeError("Add lceda-pro or easyeda-pro to PATH, or pass its path with --eda.")
-        result = probe(executable, project, args.timeout)
+        result = probe(find_eda(args.eda), project, args.timeout)
     except (ProbeError, OSError, RuntimeError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1

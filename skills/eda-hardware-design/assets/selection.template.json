@@ -1,0 +1,20 @@
+{
+  "plan_sha256": "",
+  "task_id": "",
+  "completed": [],
+  "boards": 1,
+  "specified": {},
+  "parts": [
+    {
+      "refs": [],
+      "requirement_ids": [],
+      "manufacturer": "",
+      "mpn": "",
+      "package": "",
+      "lcsc": null,
+      "evidence": "",
+      "reason": "",
+      "quote": null
+    }
+  ]
+}
