@@ -2,6 +2,7 @@
 """Check a hardware design brief before presenting it for human review."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -24,6 +25,17 @@ def unique_object(pairs):
 
 def invalid_constant(value):
     raise ValueError(f"Invalid JSON constant {value!r}")
+
+
+def read_json(raw, label):
+    try:
+        return json.loads(
+            raw.decode("utf-8-sig"),
+            object_pairs_hook=unique_object,
+            parse_constant=invalid_constant,
+        )
+    except ValueError as exc:
+        raise ValueError(f"{label}: {exc}") from exc
 
 
 def check_fields(data, fields, location):
@@ -74,11 +86,33 @@ def check_brief(brief):
             issues.append(f"{location}.priority must be 必须 or 偏好")
 
     questions = brief["open_questions"]
-    return {
+    result = {
         "ok": not issues and not questions,
         "issues": issues,
         "open_questions": questions,
     }
+    if result["ok"]:
+        canonical = json.dumps(brief, sort_keys=True, separators=(",", ":"))
+        result["brief_sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return result
+
+
+def changed_fields(previous, current):
+    """Report edits without copying the contents of either brief into logs."""
+    changes = [key for key in ("goal", "notes") if previous[key] != current[key]]
+    before = {item["id"]: item for item in previous["requirements"]}
+    after = {item["id"]: item for item in current["requirements"]}
+    for ref, item in before.items():
+        if ref not in after:
+            changes.append(f"{ref} removed")
+        else:
+            changes.extend(
+                f"{ref}.{key}" for key in sorted(ITEM_FIELDS) if item[key] != after[ref][key]
+            )
+    changes.extend(f"{ref} added" for ref in after if ref not in before)
+    if [ref for ref in before if ref in after] != [ref for ref in after if ref in before]:
+        changes.append("requirements order")
+    return changes
 
 
 def main(argv=None):
@@ -87,18 +121,22 @@ def main(argv=None):
         epilog="Exit 0: ready for review, 1: unresolved items, 2: invalid input.",
     )
     parser.add_argument("--requirements", required=True, help="Design brief JSON path, or - for UTF-8 stdin.")
+    parser.add_argument("--previous", type=Path, help="Compare with an earlier confirmed brief JSON file.")
     args = parser.parse_args(argv)
     try:
         if args.requirements == "-":
             raw = sys.stdin.buffer.read()
         else:
             raw = Path(args.requirements).read_bytes()
-        brief = json.loads(
-            raw.decode("utf-8-sig"),
-            object_pairs_hook=unique_object,
-            parse_constant=invalid_constant,
-        )
+        brief = read_json(raw, args.requirements)
         result = check_brief(brief)
+        if args.previous and result["ok"]:
+            previous = read_json(args.previous.read_bytes(), args.previous)
+            review = check_brief(previous)
+            if not review["ok"]:
+                raise ValueError("--previous must be a valid brief without open questions")
+            result["previous_sha256"] = review["brief_sha256"]
+            result["changes"] = changed_fields(previous, brief)
     except (OSError, ValueError, RecursionError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 2

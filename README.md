@@ -1,31 +1,53 @@
 # WishBoard
-面向 Codex 的嘉立创 EDA 专业版硬件设计 Skill，支持自然语言需求澄清、工程探测和原理图网表语义校验。
+面向 Codex 的嘉立创 EDA 专业版硬件设计 Skill，支持自然语言需求澄清、任务规划与批准、工程探测和原理图网表语义校验。
+
+参与开发请先阅读 [开发约定](AGENTS.md)。换电脑或接续开发时，查看 [开发交接](HANDOFF.md) 中的进度、复测命令和待验收项。
 
 ## Skill 骨架
 
 各客户端均从 [skills/eda-hardware-design/SKILL.md](skills/eda-hardware-design/SKILL.md) 所在目录安装 Skill，并保留相对目录结构。
 
-> This skill should be used when the user wants to design a circuit board, turn a hardware idea into testable requirements (硬件需求澄清、设计需求书), or use 嘉立创EDA、立创EDA or EasyEDA Pro for 原理图、PCB、布线、网表、DRC、ERC、选型、BOM or project inspection.
+> This skill should be used when the user wants to design a circuit board, turn a hardware idea into testable requirements (硬件需求澄清、设计需求书), plan hardware tasks and dependencies (硬件任务规划、任务列表批准), or use 嘉立创EDA、立创EDA or EasyEDA Pro for 原理图、PCB、布线、网表、DRC、ERC、选型、BOM or project inspection.
 
 ### Codex
 
-将 `skills/eda-hardware-design/` 整个目录安装到项目根目录的 `.agents/skills/eda-hardware-design/`，然后在项目中打开 Codex。输入 `$eda-hardware-design` 可显式调用。
+将 `skills/eda-hardware-design/` 整个目录安装到项目根目录的 `.agents/skills/eda-hardware-design/`，或安装到用户目录的 `~/.agents/skills/eda-hardware-design/`。选一个位置即可，避免多份同名 Skill 版本不一致。然后在项目中打开 Codex。输入 `$eda-hardware-design` 可显式调用。
 
 - Tested on：Windows、Codex CLI `0.178.0-alpha.5`。临时安装后，Codex 从仓库级目录发现并启用 Skill。用本地测试端点确认显式调用会将 `SKILL.md` 正文交给模型。
 - 用户已在登录后的 Codex 会话中验收工程探测的自然语言自动触发。
 
 ## 硬件需求澄清
 
-在 Codex 里输入「我要做一块 USB 供电的温湿度采集板，帮我梳理需求」。Skill 依据已知条件分轮追问，整理设计目标、每项要求的优先级和验收条件，再提交你确认。可以直接从想法开始，工程文件和位号在后续阶段提供。
+在 Codex 里输入「我要做一块 USB 供电的温湿度采集板，帮我梳理需求」。Skill 先问清影响方案的关键问题，再整理目标、优先级和验收条件。你采纳的建议才会写入需求书。可以直接从想法开始，工程文件和位号在后续阶段提供。
 
 设计需求书校验使用 Python 3.10+ 标准库。可在对话中审阅，或按[模板](skills/eda-hardware-design/assets/design-requirements.template.json)将 JSON 保存到仓库外，详见[需求澄清指南](skills/eda-hardware-design/references/requirements.md)。
 
 ```shell
 python skills/eda-hardware-design/scripts/requirements_check.py --help
 python skills/eda-hardware-design/scripts/requirements_check.py --requirements "<设计需求书路径>"
+python skills/eda-hardware-design/scripts/requirements_check.py --requirements "<新版需求书路径>" --previous "<上一版需求书路径>"
 ```
 
-在 Windows、Python 3.11 和 Codex CLI `0.179.0-alpha.5.1` 上，已验证新版 Skill 的发现、描述解析和需求书脚本。在 Codex 对话中手动加载新版 Skill，完成了多轮澄清、校验、用户确认和需求变更。独立 Codex 会话中的自然语言自动触发待验证。
+校验通过后，脚本返回完整需求书的 SHA-256 指纹 `brief_sha256`。Skill 将版本、原文和指纹一起记录，等你明确确认。修订时保留上一版，使用 `--previous` 可列出增删的需求编号及变更字段。指纹用于检查内容一致性，确认仍由你决定。
+
+在 Windows、Python 3.11 和 Codex CLI `0.179.0-alpha.5.1` 上，已验证 Skill 发现、描述解析和需求书脚本。独立 Codex 会话中以 AI 电子吧唧为例，已实测自然语言自动触发、澄清、需求确认和新增裸芯片约束后的再次确认。
+
+## 任务规划与批准
+
+确认设计需求书后，可以说「按这版需求列出硬件任务，告诉我哪些能并行、哪些还缺资料」。Skill 会按[任务列表模板](skills/eda-hardware-design/assets/task-plan.template.json)整理任务及验收条件，校验需求覆盖和依赖，展示执行顺序与阻塞原因，等你批准后再开展选型。
+
+任务列表须带确认时的 `brief_sha256`。整板项目用 `board_flow` 分列选型、引脚、原理图、原理图校验、叠层与规则、布局、布线、PCB 复核和生产文件九项工作。局部任务将该字段设为 `null`。旧任务列表需核对原版需求书后补齐这两个字段，重新校验并提请批准。
+
+脚本使用 Python 3.10+ 标准库，支持文件或标准输入。退出码 `0` 表示计划可供审阅，`1` 表示需求或任务有待解决的问题，`2` 表示输入错误。指纹不符时停止排程，外部阻塞会沿依赖传递。详见[任务规划指南](skills/eda-hardware-design/references/task-planning.md)。
+
+```shell
+python skills/eda-hardware-design/scripts/task_check.py --help
+python skills/eda-hardware-design/scripts/task_check.py --requirements "<设计需求书路径>" --plan "<任务列表路径>"
+```
+
+电子吧唧实测中，首次计划覆盖 7 条需求。增加裸芯片约束并确认后，Skill 重新校验了覆盖 8 条需求的计划，等待用户另行批准，未提前选型。需求书确认、任务列表批准和交付签字分别进行。
+
+本次优化后用上述两轮输入回放，脚本均能拦截规划阶段改写的需求书。运行 `python -B -m unittest discover -s tests -v` 可复测版本一致性和整板依赖。新版对话体验、整板任务拆解与批准后的实际执行尚未在独立会话中实机验证。
 
 ## EDA 探测
 

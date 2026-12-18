@@ -1,0 +1,25 @@
+{
+  "brief_sha256": "",
+  "board_flow": {
+    "bom": "",
+    "pinout": "",
+    "schematic": "",
+    "schematic_check": "",
+    "rules": "",
+    "placement": "",
+    "routing": "",
+    "pcb_check": "",
+    "fabrication": ""
+  },
+  "tasks": [
+    {
+      "id": "TASK-1",
+      "title": "",
+      "requirement_ids": [],
+      "depends_on": [],
+      "deliverable": "",
+      "acceptance": "",
+      "blockers": []
+    }
+  ]
+}
