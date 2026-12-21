@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 PROBE_CODE = """
@@ -187,13 +188,38 @@ def probe(executable, project, timeout):
     return {"ok": True, **result}
 
 
+def require_schematic(executable, project, timeout):
+    """Retry once only if the read-only session was closed and the tree was unavailable."""
+    for attempt in range(2):
+        try:
+            result = probe(executable, project, timeout)
+        except ProbeError as exc:
+            message = str(exc)
+            if (attempt or "Could not close EDA session" in message or not any(
+                    reason in message for reason in ("could not open the requested local project",
+                                                     "project tree did not become ready",
+                                                     "Could not read the opened project's document tree"))):
+                raise
+        else:
+            if any(isinstance(page, dict) and page.get("type") == "schematic_page"
+                   for page in result["pages"]):
+                return result
+            if attempt:
+                raise ProbeError("No schematic page found after two reads of the project tree.")
+        time.sleep(1)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", type=Path, help="Path to a local EDA project file.")
+    parser.add_argument("--require-schematic", action="store_true",
+                        help="Require a schematic page in --project. Retry an unavailable tree once.")
     parser.add_argument("--eda", help="Desktop EDA executable name or path (default: search PATH).")
     parser.add_argument("--timeout", type=int, default=60, metavar="SECONDS",
                         help="Time limit for opening a session or waiting for the project tree (default: 60).")
     args = parser.parse_args(argv)
+    if args.require_schematic and not args.project:
+        parser.error("--require-schematic needs --project")
     if not 1 <= args.timeout <= 3600:
         parser.error("--timeout must be between 1 and 3600 seconds")
 
@@ -205,9 +231,13 @@ def main(argv=None):
                 raise ProbeError(f"Project file does not exist: {project}")
             if project.suffix.lower() not in {".eprj", ".eprj2", ".eprj3"}:
                 raise ProbeError("Choose a local .eprj, .eprj2, or .eprj3 project file.")
-        result = probe(find_eda(args.eda), project, args.timeout)
+        inspect = require_schematic if args.require_schematic else probe
+        result = inspect(find_eda(args.eda), project, args.timeout)
     except (ProbeError, OSError, RuntimeError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        failure = {"ok": False, "error": str(exc), "platform": "EasyEDA Pro", "status": "blocked"}
+        if args.require_schematic:
+            failure["next_action"] = "Verify the desktop project and a saved schematic page, then retry."
+        print(json.dumps(failure), file=sys.stderr)
         return 1
 
     print(json.dumps(result))

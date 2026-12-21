@@ -9,6 +9,7 @@ import re
 import sys
 
 from probe import ProbeError, find_eda, invoke_headless
+from requirements_check import fingerprint
 
 
 SEARCH = """
@@ -100,6 +101,7 @@ def main():
         params = {"queries": queries, "exact": bool(args.lcsc), "limit": args.limit}
         response = invoke_headless(find_eda(args.eda), SEARCH, params, args.timeout)
         result = catalog(response, queries, bool(args.lcsc))
+        result["catalog_sha256"] = fingerprint(result)
         if args.output:
             with args.output.open("x", encoding="utf-8") as output:
                 json.dump(result, output, ensure_ascii=False, indent=2)

@@ -8,6 +8,9 @@
     {
       "refs": [],
       "requirement_ids": [],
+      "role": "",
+      "attributes": {},
+      "sources": {},
       "manufacturer": "",
       "mpn": "",
       "package": "",

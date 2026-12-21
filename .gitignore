@@ -35,6 +35,8 @@
 /artifacts/
 /build/
 /dist/
+design-state.json
+.wishboard/
 
 # Python
 __pycache__/

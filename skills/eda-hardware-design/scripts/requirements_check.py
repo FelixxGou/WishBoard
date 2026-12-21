@@ -38,11 +38,11 @@ def read_json(raw, label):
         raise ValueError(f"{label}: {exc}") from exc
 
 
-def check_fields(data, fields, location):
+def check_fields(data, fields, location, optional=()):
     if not isinstance(data, dict):
         raise ValueError(f"{location} must be a JSON object")
     missing = fields - data.keys()
-    extra = data.keys() - fields
+    extra = data.keys() - fields - set(optional)
     if missing:
         raise ValueError(f"{location} is missing fields: {', '.join(sorted(missing))}")
     if extra:
@@ -61,6 +61,34 @@ def fingerprint(data):
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def check_properties(values, location, issues):
+    if not isinstance(values, dict):
+        raise ValueError(f"{location} must be an object")
+    for key, value in values.items():
+        check_text(key, location, issues)
+        check_text(value, f"{location}.{key}", issues)
+
+
+def check_hardware(rules, location, issues):
+    if not isinstance(rules, list):
+        raise ValueError(f"{location} must be an array")
+    roles = set()
+    for i, rule in enumerate(rules):
+        label = f"{location}[{i}]"
+        check_fields(rule, {"role", "count", "attributes"}, label, {"same_model"})
+        role = rule["role"]
+        check_text(role, f"{label}.role", issues)
+        if role in roles:
+            issues.append(f"{label}: repeated role {role}")
+        roles.add(role)
+        count = rule["count"]
+        if count is not None and (type(count) is not int or count < 1):
+            raise ValueError(f"{label}.count must be a positive integer or null")
+        if not isinstance(rule.get("same_model", False), bool):
+            raise ValueError(f"{label}.same_model must be boolean")
+        check_properties(rule["attributes"], f"{label}.attributes", issues)
+
+
 def check_brief(brief):
     check_fields(brief, BRIEF_FIELDS, "Design brief")
     issues = []
@@ -77,7 +105,8 @@ def check_brief(brief):
     seen = set()
     for index, item in enumerate(brief["requirements"]):
         location = f"requirements[{index}]"
-        check_fields(item, ITEM_FIELDS, location)
+        check_fields(item, ITEM_FIELDS, location, {"hardware"})
+        check_hardware(item.get("hardware", []), f"{location}.hardware", issues)
         for field in ("category", "statement", "acceptance"):
             check_text(item[field], f"{location}.{field}", issues)
         identifier = item["id"]
@@ -111,7 +140,8 @@ def changed_fields(previous, current):
             changes.append(f"{ref} removed")
         else:
             changes.extend(
-                f"{ref}.{key}" for key in sorted(ITEM_FIELDS) if item[key] != after[ref][key]
+                f"{ref}.{key}" for key in sorted(item.keys() | after[ref].keys())
+                if item.get(key) != after[ref].get(key)
             )
     changes.extend(f"{ref} added" for ref in after if ref not in before)
     if [ref for ref in before if ref in after] != [ref for ref in after if ref in before]:

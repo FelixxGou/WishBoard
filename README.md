@@ -49,7 +49,17 @@ python skills/eda-hardware-design/scripts/task_check.py --requirements "<设计�
 
 本次优化后用上述两轮输入回放，脚本均能拦截规划阶段改写的需求书。运行 `python -B -m unittest discover -s tests -v` 可复测版本一致性和整板依赖。新版对话体验、整板任务拆解与批准后的实际执行尚未在独立会话中实机验证。
 
-## 器件选型与初版 BOM（未测试）
+## 项目版本与变更
+
+用自然语言说明修改意图即可。例如「保留现在的双麦，先比较四麦方案的成本」。Skill 会保留生效版，单独列出候选与冲突。明确的数量、接口、按键用途和指定料按结构化规则核对。改变已确认要求时，先展示受影响的任务和位号。确认新版后，旧计划、BOM 及已登记的下游文件失效，需重新批准计划。
+
+项目状态保存在仓库外的 `design-state.json` 和 `.wishboard/`，换电脑时连同设计文件一起迁移。下面的命令用于查看状态。提案、确认、批准、候选和文件登记见[项目状态与换版](skills/eda-hardware-design/references/design-state.md)。
+
+```shell
+python skills/eda-hardware-design/scripts/design_state.py --project "<设计目录>" status
+```
+
+## 器件选型与初版 BOM（完整流程未测试）
 
 **真实项目全流程未测试。** 尚未用用户提供的实际清单、规格书和报价完成从选型对话到 BOM 导出的验收。
 
@@ -60,10 +70,12 @@ python skills/eda-hardware-design/scripts/task_check.py --requirements "<设计�
 ```shell
 python skills/eda-hardware-design/scripts/part_search.py --keyword ESP32-S3 --limit 5
 python skills/eda-hardware-design/scripts/part_search.py --lcsc C1523 C2913192 --output "<新查库结果路径>"
-python skills/eda-hardware-design/scripts/bom.py --requirements "<已确认需求书>" --plan "<已批准任务>" --selection "<选型文件>" --catalog "<查库结果路径>" --provided "<指定料 CSV>" --csv "<新 BOM 路径>"
+python skills/eda-hardware-design/scripts/design_state.py --project "<设计目录>" bom "<选型文件>" --catalog "<查库结果路径>" --provided "<指定料 CSV>"
 ```
 
-`--provided` 可选，用于按位号锁定指定料。BOM 默认输出 JSON，支持另存 CSV。缺价时不计算整单总价，库存不足会告警。查库不提供实时采购承诺，价格和库存需另附带日期与来源的资料。结果用于设计复核，不下单、不修改工程。
+已记录需求确认和任务批准后运行。加 `--candidate` 可独立比较候选，`--provided` 可选，用于按位号锁定指定料。校验通过后自动归档 JSON 和 CSV。保留带指纹的原始查库快照，在选型文件单列补充来源。缺价只报已报价小计和覆盖情况，库存不足会告警。价格和库存需另附带日期与来源的资料。结果用于设计复核，不下单、不修改工程。独立 `bom.py` 用于预检和旧版回放。
+
+Windows、Python 3.11.15、Codex CLI `0.179.0-alpha.5.1` 已验证新版 Skill 发现、启用和描述解析。27 项回归测试通过。嘉立创 EDA V4.1.128 已实测精确查库和快照指纹。脚本只能核对录入的规则与属性，仍需人工核对资料、兼容性和实际设计。
 
 已有局部验证记录。在 Windows、Python 3.11、嘉立创 EDA 专业版 V4.1.128 上核对了关键词搜索和两个 C 编号的精确查询，并用真实查询结果与模拟定制件检查了数量合并、JSON 和 CSV 导出。
 
@@ -77,11 +89,12 @@ python skills/eda-hardware-design/scripts/bom.py --requirements "<已确认需�
 python skills/eda-hardware-design/scripts/probe.py --help
 python skills/eda-hardware-design/scripts/probe.py
 python skills/eda-hardware-design/scripts/probe.py --project "<工程文件路径>"
+python skills/eda-hardware-design/scripts/probe.py --project "<工程文件路径>" --require-schematic
 ```
 
 成功时标准输出为 JSON，包含 `ok`、`version`、`project` 和 `pages`。`--project` 接受本地 `.eprj`、`.eprj2` 或 `.eprj3` 工程文件。探测会临时打开工程并列出原理图图页、PCB 和拼板。只查询版本时 `project` 为 `null`，`pages` 为空。失败时返回非零退出码，运行错误以 JSON 写入标准错误。
 
-实机验收覆盖版本查询，以及用 EDA 自建的空白 `.eprj3` 工程核对工程标识和三类图页。旧版等待分支、国际版以及 `.eprj`、`.eprj2` 工程未实机验证。
+实机验收覆盖版本查询，以及用 EDA 自建的空白 `.eprj3` 工程核对工程标识和三类图页。需要原理图时加 `--require-schematic`，图页不可用时有限重试并报告阻塞。新增故障处理已通过模拟测试，旧版等待分支、国际版以及 `.eprj`、`.eprj2` 工程未实机验证。
 
 ## 网表语义校验
 

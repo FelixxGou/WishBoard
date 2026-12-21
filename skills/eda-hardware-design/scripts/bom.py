@@ -10,14 +10,14 @@ from pathlib import Path
 import re
 import sys
 
-from requirements_check import check_fields, check_text, read_json
+from requirements_check import check_fields, check_properties, check_text, fingerprint, read_json
 from task_check import check_plan
 
 
 IDENTITY = ("manufacturer", "mpn", "package", "lcsc")
 COLUMNS = ("refs", "per_board", "quantity", *IDENTITY, "footprint", "specified_refs",
            "requirement_ids", "evidence", "reason", "stock", "unit_cny", "subtotal_cny",
-           "quote_date", "quote_source")
+           "quote_date", "quote_source", "trace")
 
 
 def text_field(value, label):
@@ -90,7 +90,7 @@ def check_locks(locks, placements, issues):
                 issues.append(f"{ref}: specified {key} {value!r} cannot be replaced by {placements[ref][key]!r}")
 
 
-def lookup(part, catalog, issues):
+def lookup(part, catalog, issues, warnings):
     code = part["lcsc"]
     if code is None:
         return None
@@ -108,11 +108,55 @@ def lookup(part, catalog, issues):
         return None
     item = matches[0]
     for key in IDENTITY:
+        if (key in ("manufacturer", "package") and item.get(key) in ("", None)
+                and part.get("sources", {}).get(key)):
+            warnings.append(f"{code}: {key} missing in EDA, verify supplemental source")
+            continue
         if item.get(key) != part[key]:
             issues.append(f"{code}: {key} differs from EDA library ({item.get(key)!r})")
     for key in ("device_uuid", "footprint", "footprint_uuid"):
         check_text(item.get(key) or "", f"{code}.{key}", issues)
     return item
+
+
+def trace_part(part, item):
+    sources = part.get("sources", {})
+    provenance = {}
+    for key in IDENTITY:
+        if item and item.get(key):
+            provenance[key] = "EDA"
+        elif part[key] is not None:
+            provenance[key] = sources.get(key, part["evidence"])
+    return {
+        "refs": part["refs"], "requirement_ids": part["requirement_ids"],
+        "role": part.get("role"), "attributes": part.get("attributes", {}),
+        "sources": sources, "identity_sources": provenance, "evidence": part["evidence"],
+    }
+
+
+def check_constraints(brief, parts, scope, issues, warnings):
+    for req in brief["requirements"]:
+        identifier = req["id"]
+        if identifier not in scope:
+            continue
+        problems = issues if req["priority"] == "必须" else warnings
+        for rule in req.get("hardware", []):
+            role = rule["role"]
+            matches = [part for part in parts if part.get("role") == role]
+            label = f"{identifier}/{role}"
+            count = sum(len(p["refs"]) for p in matches)
+            if not count or (rule["count"] is not None and count != rule["count"]):
+                problems.append(f"{label}: expected {rule['count'] or 'at least one'}, got {count}")
+            if rule.get("same_model") and len({(p["manufacturer"], p["mpn"]) for p in matches}) > 1:
+                problems.append(f"{label}: must use the same model")
+            for part in matches:
+                refs = ",".join(part["refs"])
+                if identifier not in part["requirement_ids"]:
+                    problems.append(f"{label}: {refs} missing requirement link")
+                for key, expected in rule["attributes"].items():
+                    actual = part[key] if key in IDENTITY else part.get("attributes", {}).get(key)
+                    if actual != expected:
+                        problems.append(f"{label}: {refs} {key} expected {expected!r}, got {actual!r}")
 
 
 def apply_quote(row, quote, issues, warnings):
@@ -173,10 +217,22 @@ def build(brief, plan, selection, catalog=None, provided=None):
     if not isinstance(parts, list) or not parts:
         raise ValueError("parts must be a nonempty array")
     requirements = {r["id"] for r in brief["requirements"]}
+    if isinstance(catalog, dict) and "catalog_sha256" in catalog:
+        raw = {k: v for k, v in catalog.items() if k != "catalog_sha256"}
+        if fingerprint(raw) != catalog["catalog_sha256"]:
+            issues.append("Catalog changed after lookup. Restore the raw snapshot and use sources")
     groups, placements, covered = {}, {}, set()
+    by_code = {}
     for index, part in enumerate(parts):
         label = f"parts[{index}]"
-        check_fields(part, {*IDENTITY, "refs", "requirement_ids", "evidence", "reason", "quote"}, label)
+        check_fields(part, {*IDENTITY, "refs", "requirement_ids", "evidence", "reason", "quote"},
+                     label, {"role", "attributes", "sources"})
+        if part.get("role", "") != "":
+            text_field(part["role"], f"{label}.role")
+        for field in ("attributes", "sources"):
+            check_properties(part.get(field, {}), f"{label}.{field}", issues)
+        if set(IDENTITY).intersection(part.get("attributes", {})):
+            issues.append(f"{label}: identity fields cannot be overridden in attributes")
         for key in ("manufacturer", "mpn", "package", "evidence", "reason"):
             text_field(part[key], f"{label}.{key}")
         refs = strings(part["refs"], f"{label}.refs")
@@ -188,15 +244,18 @@ def build(brief, plan, selection, catalog=None, provided=None):
             if ref_id(ref) in placements:
                 issues.append(f"Duplicate designator {ref}")
             placements[ref] = part
-        item = lookup(part, catalog, issues)
+        item = lookup(part, catalog, issues, warnings)
         key = tuple(part[k] for k in IDENTITY)
+        if part["lcsc"] and by_code.setdefault(part["lcsc"], key) != key:
+            issues.append(f"{label}: conflicting identities for {part['lcsc']}")
         row = groups.setdefault(key, {
             **dict(zip(IDENTITY, key)), "refs": [], "requirement_ids": [], "reason": [], "evidence": [],
             "footprint": item.get("footprint") if item else None,
             "device_uuid": item.get("device_uuid") if item else None,
             "footprint_uuid": item.get("footprint_uuid") if item else None,
-            "quote": None,
+            "quote": None, "trace": [],
         })
+        row["trace"].append(trace_part(part, item))
         row["refs"].extend(part["refs"])
         for field, values in (("requirement_ids", part["requirement_ids"]),
                               ("reason", [part["reason"]]), ("evidence", [part["evidence"]])):
@@ -205,7 +264,9 @@ def build(brief, plan, selection, catalog=None, provided=None):
             if row["quote"] is not None and row["quote"] != part["quote"]:
                 issues.append(f"{label}: conflicting quotes for the same part")
             row["quote"] = part["quote"]
-    uncovered = set(tasks[task_id]["requirement_ids"]) - covered
+    scope = set(tasks[task_id]["requirement_ids"])
+    check_constraints(brief, parts, scope | covered, issues, warnings)
+    uncovered = scope - covered
     if uncovered:
         issues.append(f"BOM task requirements not covered: {sorted(uncovered)}")
     locks = selection["specified"]
@@ -227,7 +288,11 @@ def build(brief, plan, selection, catalog=None, provided=None):
     return {
         "ok": True, "stage": "preliminary", "task_id": task_id,
         "brief_sha256": report["brief_sha256"], "plan_sha256": report["plan_sha256"],
-        "catalog": {k: catalog.get(k) for k in ("version", "queried_at")} if isinstance(catalog, dict) else None,
+        "catalog": {k: catalog.get(k) for k in ("version", "queried_at", "catalog_sha256")}
+        if isinstance(catalog, dict) else None,
+        "selection_sha256": fingerprint(selection),
+        "priced_lines": len(priced), "line_count": len(rows),
+        "priced_subtotal_cny": str(sum(priced)) if priced else None,
         "boards": boards, "items": rows, "warnings": warnings,
         "unpriced": [r["mpn"] for r in rows if r["unit_cny"] is None],
         "total_cny": str(sum(priced)) if len(priced) == len(rows) else None,
@@ -236,10 +301,21 @@ def build(brief, plan, selection, catalog=None, provided=None):
 
 def cell(value):
     if isinstance(value, list):
-        value = ", ".join(value)
+        value = json.dumps(value, ensure_ascii=False) if value and isinstance(value[0], dict) else ", ".join(value)
     if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
         return "'" + value
     return value
+
+
+def write_csv(path, result):
+    if not result["ok"]:
+        raise ValueError("Cannot export invalid BOM")
+    with path.open("x", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow((*COLUMNS, "stage", "revision"))
+        for row in result["items"]:
+            writer.writerow([cell(row[key]) for key in COLUMNS] +
+                            [result["stage"], result.get("revision", "")])
 
 
 def main():
@@ -273,11 +349,7 @@ def main():
         provided = read_provided(args.provided) if args.provided else None
         result = build(**bundle, catalog=catalog, provided=provided)
         if result["ok"] and args.csv:
-            with args.csv.open("x", encoding="utf-8-sig", newline="") as handle:
-                writer = csv.writer(handle)
-                writer.writerow(COLUMNS)
-                for row in result["items"]:
-                    writer.writerow([cell(row[key]) for key in COLUMNS])
+            write_csv(args.csv, result)
     except (ValueError, OSError, csv.Error, RecursionError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 2

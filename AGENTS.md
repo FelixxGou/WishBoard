@@ -10,6 +10,7 @@
 - 运行脚本使用 Python 3.10+ 标准库。脚本探测环境或读取配置，不写死机器路径或端口。仓库不得包含密钥、.env、用户工程路径、工程文件、网表、生产文件或生成产物，核查 .gitignore。
 - 修改 EDA API 调用前先查[官方指南](https://prodocs.lceda.cn/cn/api/guide)、[调用说明](https://prodocs.lceda.cn/cn/api/guide/invoke-apis)和[API 参考](https://prodocs.lceda.cn/cn/api/reference/pro-api)。核实的签名、日期与适用版本写入 references/api-quickref.md。维护时发现冲突，以官方为准并记入变更日志。
 - 需求书确认、任务列表批准、交付签字分开处理。保留已确认需求原文和指纹。ERC、DRC 之外还要核对网表语义。区分任务计划、实际执行和实机验证。
+- 项目版本由 `scripts/design_state.py` 管理。修改版本流程时回归候选隔离、指定料、上游变更与下游失效。保留查库原始快照和字段来源。EDA 操作失败时报告阻塞，未经用户授权不切换设计工具。
 
 ## 校验和交接
 
