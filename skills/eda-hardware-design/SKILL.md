@@ -1,12 +1,12 @@
 ---
 name: eda-hardware-design
-description: "This skill should be used when the user wants to design a circuit board, turn a hardware idea into testable requirements (硬件需求澄清、设计需求书), plan hardware tasks and dependencies (硬件任务规划、任务列表批准), review hardware project progress or pin assignments (硬件项目进度、引脚分配、引脚冲突), or use 嘉立创EDA、立创EDA or EasyEDA Pro for 原理图、PCB、布线、网表、DRC、ERC、选型、BOM or project inspection."
+description: "This skill should be used when the user wants to design a circuit board, turn a hardware idea into testable requirements (硬件需求澄清、设计需求书), plan hardware tasks and dependencies (硬件任务规划、任务列表批准), review hardware project progress or pin assignments (硬件项目进度、引脚分配、引脚冲突), or use 嘉立创EDA、立创EDA or EasyEDA Pro for 原理图、原理图自动排版、器件放置、PCB、布线、网表、DRC、ERC、选型、BOM or project inspection."
 license: MIT
 ---
 
 # EDA 硬件设计
 
-根据用户意图进入需求澄清、任务规划、器件选型与 BOM、引脚分配、原理图工程初始化与器件放置、工程探测或网表校验。只查料、查版本、查图页或核对已有清单时直接进入对应流程。
+根据用户意图进入需求澄清、任务规划、器件选型与 BOM、引脚分配、原理图初始化、自动排版与器件放置、工程探测或网表校验。只查料、查版本、查图页或核对已有清单时直接进入对应流程。
 用用户的语言说清结论、影响和需要决定的事。避免反复介绍技能、脚本和内部流程，接受意思明确的自然回答，无需指定回复口令。
 
 ## 接续设计项目
@@ -43,8 +43,9 @@ license: MIT
 1. 关键器件查库不等于完成选型。整板发布设计 BOM 需检查配套料。缺有效 BOM、存在候选或前置任务未完成时，停在当前阶段，不编制正式引脚表。
 2. 读取[分级、资料与引脚校验](references/verification.md)。按实际器件手册整理焊盘、资源、保留脚和网络，运行 `record pinout` 并使用生成的表格。列明校验范围和未核实项。
 3. 整板项目进入 `schematic` 且需要新工程时，按[原理图初始化指南](references/schematic.md)核对当前引脚表版本和已有工程。用 `scripts/schematic.py` 创建并复查空白图页。用户已有工程只探测，失败保留现场。初始化不得登记为原理图完成。
-4. 当前版本已初始化空白工程且获准绘制时，按[器件放置指南](references/placement.md)从生效 BOM、引脚表与图页生成放置表。用 `scripts/place.py` 在新副本按坐标放置并重开核验。缺唯一库映射时列出阻塞位号，不替换指定料。放置回执不能证明接线完成。
-5. 原理图和生产 BOM 还需核对网表及已登记文件。仅以相应等级已通过的记录报告进度，交付签字需单独取得。
+4. 当前版已有空白图页时，按[自动排版指南](references/layout.md)从用户约束和功能分区整理分组、禁放区，用 `scripts/layout.py` 生成放置表。检查跨页网络和未分配网络的位号。只需方案时不写工程，用户指定完整坐标时沿用手工表。
+5. 已获准绘制且尚无放置副本时，按[器件放置指南](references/placement.md)用 `scripts/place.py` 在新副本按坐标放置并重开核验。缺唯一库映射时列出阻塞位号，不替换指定料。放置回执不能证明接线完成。
+6. 原理图和生产 BOM 还需核对网表及已登记文件。仅以相应等级已通过的记录报告进度，交付签字需单独取得。
 
 ## 工程探测
 
@@ -63,6 +64,6 @@ license: MIT
 ## 后续阶段的约束
 
 - 需求书确认、任务列表批准、交付签字是三个独立的人工作业卡点。
-- 当前可创建图页并按坐标放置系统库器件，尚不自动排版、接线或进行 PCB 布线。用 `record` 登记已复核的实际文件，探测成功、草稿或脚本执行完成都不能证明已完成设计。
+- 当前可创建图页、自动排版并放置系统库器件，尚不自动接线或进行 PCB 布线。用 `record` 登记已复核的实际文件，探测成功、草稿或脚本执行完成都不能证明已完成设计。
 - DRC 与 ERC 之外，校验还应核对网表语义，包括引脚、跨页网络、NC 和器件数量。
 - 工程路径仅在运行时提供。密钥、工程文件和生成产物保存在仓库外。

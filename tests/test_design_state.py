@@ -18,6 +18,7 @@ import design_state
 import pinout_check
 import part_search
 import place
+import layout as auto_layout
 import probe
 import schematic
 from requirements_check import fingerprint
@@ -392,29 +393,68 @@ class RevisionTests(unittest.TestCase):
         with self.assertRaises(probe.ProbeError):
             schematic.verify_pages(result, path, ["vcc"], created)
 
-    @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in EDA system library test")
-    def test_desktop_placement(self):
+    def desktop_capacitors(self, refs):
         params = {"queries": ["C1523"], "exact": True, "limit": 5}
         raw = probe.invoke_headless(probe.find_eda(None), part_search.SEARCH, params, 60)
         catalog = part_search.catalog(raw, params["queries"], True)
         catalog["catalog_sha256"] = fingerprint(catalog)
         part, = catalog["items"]
         self.brief["goal"] = "双页放置测试"
-        self.brief["requirements"][0].update(category="测试", statement="两颗同型号电容",
-            acceptance="复核位号和引脚", hardware=[{"role": "cap", "count": 2, "attributes": {}}])
+        self.brief["requirements"][0].update(category="测试", statement="同型号电容",
+            acceptance="复核位号和引脚", hardware=[{"role": "cap", "count": len(refs), "attributes": {}}])
         self.plan["brief_sha256"] = fingerprint(self.brief)
         self.part.update({key: part[key] for key in bom.IDENTITY})
-        self.part.update(role="cap", attributes={}, refs=["C17", "C18"], reason="双页验证")
+        self.part.update(role="cap", attributes={}, refs=refs, reason="双页验证")
         self.approve_board()
         checks = {key: {"refs": [], "evidence": "模拟测试", "missing": []}
                   for key in ("power", "peripherals", "protection", "connectors", "assembly")}
         self.generate("--coverage", self.write("coverage.json", checks),
                       "--catalog", self.write("catalog.json", catalog))
         pins = self.pins()
-        pins["devices"][0].update(ref="C17", mpn=part["mpn"])
-        pins["assignments"][0].update(ref="C17", direction="passive")
+        pins["nets"] = [f"N{i}" for i in range(len(refs) // 2)]
+        pins["devices"], pins["assignments"] = [], []
+        for i, ref in enumerate(refs):
+            pad = "1" if i % 2 and i != 3 else "2"
+            pins["devices"].append(dict(ref=ref, mpn=part["mpn"], source="模拟引脚表",
+                                        pads=[dict(pad=pad, resource=pad, functions=["cap"], reserved=False)]))
+            pins["assignments"].append(dict(ref=ref, pad=pad, net=pins["nets"][i//2],
+                                            function="cap", direction="passive"))
         self.cli("record", "pinout", self.write("pinout.json", pins))
-        init = self.init_cli()
+        return pins, self.init_cli()
+
+    @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in EDA automatic layout")
+    def test_desktop_layout(self):
+        refs = ["C17", "C18", "C19", "C20"]
+        self.desktop_capacitors(refs)
+        rules = self.write("rules.json", {"groups": [{"page": "电源", "refs": refs[:2]},
+                                                     {"page": "MCU", "refs": refs[2:]}]})
+        args = ["--project", str(self.root)]
+        output = StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            self.assertEqual(auto_layout.main(args + ["--rules", str(rules), "--output", "auto.json"]),
+                             0, output.getvalue())
+        planned = json.loads(output.getvalue())
+        self.assertEqual(planned["page_counts"], {"电源": 2, "MCU": 2})
+        self.assertEqual(planned["cross_page_nets"], [])
+        self.assertFalse(list(self.root.glob("placed-r*")))
+        out = StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            self.assertEqual(place.main(args + ["--layout", str(self.root / "auto.json")]), 0, out.getvalue())
+        rows = json.loads(out.getvalue())["components"]
+        for row in planned["components"]:
+            actual = rows[row["ref"]]
+            self.assertEqual((actual["x"], actual["y"]), (row["x"], row["y"]))
+        self.assertEqual(rows["C20"]["rotation"], 180)
+        for a, b in (refs[:2], refs[2:]):
+            pin_a = next(p for p in rows[a]["pins"] if p["number"] == "2")
+            pin_b = next(p for p in rows[b]["pins"] if p["number"] == ("2" if b == "C20" else "1"))
+            self.assertEqual(pin_a["y"], pin_b["y"])
+            self.assertLess(pin_a["x"], pin_b["x"])
+        self.assertEqual(self.cli("status")["next"], "schematic")
+
+    @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in EDA system library test")
+    def test_desktop_placement(self):
+        pins, init = self.desktop_capacitors(["C17", "C18"])
         layout = {"placement_sha256": pins["placement_sha256"], "components": [
             {"ref": ref, "page": page, "x": 300, "y": 500, "rotation": angle, "mirror": mirror}
             for ref, page, angle, mirror in [("C17", "电源", 0, False), ("C18", "MCU", 90, True)]]}

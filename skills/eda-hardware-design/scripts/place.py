@@ -17,7 +17,38 @@ from requirements_check import check_fields, fingerprint
 import schematic
 
 
-PLACE_CODE = """
+LIBRARY_CODE = """
+const library = new Map();
+async function resolvePart(item) {
+    const {lcsc, ref} = item;
+    if (!library.has(lcsc)) {
+        const hits = (await eda.lib_Device.getByLcscIds(lcsc, undefined, true))
+            .filter(d => d.otherProperty?.["Supplier Part"] === lcsc);
+        if (hits.length !== 1) throw new Error(ref + ": ambiguous or missing " + lcsc);
+        const d = hits[0];
+        if (!d.libraryUuid || !d.symbol?.uuid || !d.symbol.libraryUuid)
+            throw new Error(ref + ": missing device or symbol library");
+        const geo = await eda.lib_Symbol.getGeometry(d.symbol.uuid, d.symbol.libraryUuid);
+        if (geo?.uuid !== d.symbol.uuid || !geo.pins?.length)
+            throw new Error(ref + ": missing symbol geometry");
+        const shape = JSON.stringify({uuid:geo.uuid, box:geo.fullBBox,
+            pins:geo.pins.map(p => [String(p.pinNumber), p.x, p.y, p.side])});
+        library.set(lcsc, {d, shape, numbers:geo.pins.map(p => String(p.pinNumber)).sort()});
+    }
+    const entry = library.get(lcsc);
+    const {d, numbers, shape} = entry, props = d.otherProperty;
+    if (d.uuid !== item.device_uuid || d.footprintUuid !== item.footprint_uuid ||
+        props["Manufacturer Part"] !== item.mpn || props.Manufacturer !== item.manufacturer ||
+        props["Supplier Footprint"] !== item.package)
+        throw new Error(ref + ": live library differs from design BOM");
+    if (item.pads.some(p => !numbers.includes(p))) throw new Error(ref + ": pin table mismatch");
+    if (item.shape !== undefined && item.shape !== shape) throw new Error(ref + ": symbol geometry changed");
+    return entry;
+}
+"""
+
+
+PLACE_CODE = LIBRARY_CODE + """
 const {projectId, write, timeout} = __CLI__.args;
 const project = eda.dmt_Project, editor = eda.dmt_EditorControl;
 const parts = eda.sch_PrimitiveComponent, doc = eda.sch_Document;
@@ -54,31 +85,14 @@ async function open(page) {
 }
 
 // Resolve the complete batch before making the first change.
-const library = new Map(), sources = [];
+const sources = [];
 for (const {page, items} of groups) {
     await open(page);
     if (!write) continue;
     if ((await parts.getAll("part", false)).length) throw new Error("Expected a blank page");
     for (const item of items) {
-        const {lcsc, ref} = item;
-        if (!library.has(lcsc)) {
-            const hits = (await eda.lib_Device.getByLcscIds(lcsc, undefined, true))
-                .filter(d => d.otherProperty?.["Supplier Part"] === lcsc);
-            if (hits.length !== 1) throw new Error(ref + ": ambiguous or missing " + lcsc);
-            const d = hits[0];
-            if (!d.libraryUuid || !d.symbol?.uuid || !d.symbol.libraryUuid)
-                throw new Error(ref + ": missing device or symbol library");
-            const geo = await eda.lib_Symbol.getGeometry(d.symbol.uuid, d.symbol.libraryUuid);
-            if (geo?.uuid !== d.symbol.uuid || !geo.pins?.length)
-                throw new Error(ref + ": missing symbol geometry");
-            library.set(lcsc, {d, numbers: geo.pins.map(p => String(p.pinNumber)).sort()});
-        }
-        const {d, numbers} = library.get(lcsc), props = d.otherProperty;
-        if (d.uuid !== item.device_uuid || d.footprintUuid !== item.footprint_uuid ||
-            props["Manufacturer Part"] !== item.mpn || props.Manufacturer !== item.manufacturer ||
-            props["Supplier Footprint"] !== item.package)
-            throw new Error(ref + ": live library differs from design BOM");
-        if (item.pads.some(p => !numbers.includes(p))) throw new Error(ref + ": pin table mismatch");
+        const {d, numbers} = await resolvePart(item);
+        const ref = item.ref;
         sources.push({ref, library_uuid:d.libraryUuid, device_uuid:d.uuid, symbol_uuid:d.symbol.uuid,
                       footprint_uuid:d.footprintUuid, numbers});
     }
@@ -129,19 +143,40 @@ def number(value):
     return type(value) in (int, float) and abs(value) <= 2**53 - 1 and math.isfinite(value)
 
 
-def prepare(bom, pinout, layout, pages):
-    check_fields(layout, {"placement_sha256", "components"}, "layout")
+def library_items(bom, pinout):
     parts = positions(bom)
     digest = fingerprint(parts)
-    if any(data.get("placement_sha256") != digest for data in (layout, pinout, bom)):
-        raise ValueError("Layout, design BOM and pinout must reference the same placements")
+    if any(data.get("placement_sha256") != digest for data in (pinout, bom)):
+        raise ValueError("Design BOM and pinout must reference the same placements")
     pads = {row["ref"]: [p["pad"] for p in row["pads"]] for row in pinout["devices"]}
+    items = {}
+    keys = ("lcsc", "device_uuid", "footprint_uuid", "footprint", "manufacturer", "mpn", "package")
+    for ref, part in parts.items():
+        fields = {k: part[k] for k in keys}
+        if not all(fields.values()):
+            raise ValueError(f"{ref}: missing exact library mapping. Do not substitute a different part")
+        items[ref] = {**fields, "ref": ref, "pads": pads.get(ref, [])}
+    return items
+
+
+def prepare(bom, pinout, layout, pages):
+    check_fields(layout, {"placement_sha256", "components"}, "layout", optional={"auto"})
+    parts = library_items(bom, pinout)
+    if layout["placement_sha256"] != bom["placement_sha256"]:
+        raise ValueError("Layout, design BOM and pinout must reference the same placements")
     groups = {p["name"]: {"page": p["uuid"], "name": p["name"], "items": []}
               for p in pages if p["type"] == "schematic_page"}
     if (len(groups) != sum(p["type"] == "schematic_page" for p in pages)
             or len({g["page"] for g in groups.values()}) != len(groups)):
         raise ValueError("Duplicate page name or ID in initialization receipt")
     rows = layout["components"]
+    if "auto" in layout:
+        auto = layout["auto"]
+        if (auto["pinout_sha256"] != fingerprint(pinout) or auto["components_sha256"] != fingerprint(rows)
+                or auto["pages"] != {name: g["page"] for name, g in groups.items()}):
+            raise ValueError("Automatic layout is stale or modified. Regenerate it")
+        for item in parts.values():
+            item["shape"] = auto["symbols"][item["lcsc"]]
     if not isinstance(rows, list) or not rows:
         raise ValueError("Provide a nonempty components array")
     seen, anchors = set(), set()
@@ -158,14 +193,15 @@ def prepare(bom, pinout, layout, pages):
         if anchor in anchors:
             raise ValueError(f"{ref}: duplicate anchor on {page}")
         anchors.add(anchor)
-        keys = ("lcsc", "device_uuid", "footprint_uuid", "footprint", "manufacturer", "mpn", "package")
-        part = {k: parts[ref][k] for k in keys}
-        if not all(part.values()):
-            raise ValueError(f"{ref}: missing exact library mapping. Do not substitute a different part")
-        groups[page]["items"].append({**row, **part, "pads": pads.get(ref, [])})
+        groups[page]["items"].append({**row, **parts[ref]})
     if seen != parts.keys():
         raise ValueError(f"Missing BOM designators: {sorted(parts.keys() - seen)}")
     return list(groups.values())
+
+
+def rotate(x, y, angle):
+    """Rotate library offsets using canvas readback angles."""
+    return ((x, y), (-y, x), (-x, -y), (y, -x))[angle // 90]
 
 
 def verify(groups, written, reopened):
@@ -194,6 +230,13 @@ def verify(groups, written, reopened):
                     or not set(item["pads"]).issubset(source["numbers"])
                     or any(not number(pin.get(k)) for pin in pins for k in ("x", "y", "rotation"))):
                 raise probe.ProbeError(f"{ref}: invalid pin numbers or geometry")
+            if "shape" in item:
+                shape = json.loads(item["shape"])
+                predicted = {n: rotate(x, y, item["rotation"]) for n, x, y, _ in shape["pins"]}
+                for pin in pins:
+                    dx, dy = predicted[pin["number"]]
+                    if (abs(pin["x"] - item["x"] - dx) > 1e-6 or abs(pin["y"] - item["y"] - dy) > 1e-6):
+                        raise probe.ProbeError(f"{ref}.{pin['number']}: pin differs from planned position")
             actual[ref] = {**row, "pins": sorted(pins, key=lambda p: (p["number"], p["x"], p["y"]))}
         if actual.keys() != expected.keys():
             raise probe.ProbeError("Missing components on readback")

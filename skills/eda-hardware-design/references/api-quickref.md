@@ -56,6 +56,10 @@
 
 `ISCH_PrimitiveComponent` 的无参 getter 使用 `getState_` 前缀。字符串字段有 `PrimitiveId`、`Designator`、`ManufacturerId`、`SupplierId`，后三者需检查缺失。数值字段为 `X`、`Y`、`Rotation`，布尔字段为 `Mirror`、`AddIntoBom`、`AddIntoPcb`。通过 `Component`、`Symbol`、`Footprint` 读取库对象标识。来源库 UUID 与工程库 UUID 可能不同，分别记录并对比同一工程保存前后结果。
 
+## 自动排版几何
+
+2026-12-22 复核[符号几何接口](https://prodocs.lceda.cn/cn/api/reference/pro-api.lib_symbol.getgeometry.html)并在 V4.1.128 半离线模式实测。排版复用上表两个查库接口。`getGeometry` 自 V4.1.91 提供，读取 `fullBBox.minX/minY/maxX/maxY`，各引脚的 `pinNumber`、`x`、`y` 和 `side` 均相对符号锚点解释。排版只旋转不镜像，画布回读角为 90° 时局部偏移 `(x,y)` 转为 `(-y,x)`。引脚偏移不取整。图框工作区是针对默认 A4 的预留区域，未从 API 自动识别任意图框。
+
 ## 系统器件库
 
 2026-12-18 核实并在 Windows 嘉立创 EDA 专业版 V4.1.128 实测。以下接口均为 Beta，其他版本未实机验证。
