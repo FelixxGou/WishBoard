@@ -37,6 +37,25 @@
 
 `mode query` 读取当前模式。`open --headless true --path <file>` 打开新目录中仅含 `{}` 的 `.eprj3` 时，实测客户端会逐步生成默认板、首页、PCB 和拼板。这是特定客户端行为，官方未承诺该初始化格式。它与 [`createProject`](https://prodocs.lceda.cn/cn/api/reference/pro-api.dmt_project.createproject.html) 的空工程语义不同。仅供新建使用，禁止对已有文件写入空对象。过早操作首页可能改名失败。写操作不重试，使用 `waitForReady` 和限时回读，再以新会话复核。对每张已保存图页调用 `format validate --file <页.esch2>`，同时检查外层及返回值中的 `ok`。格式校验不覆盖电气连接。
 
+## 原理图器件放置与回读
+
+2026-12-22 对照[调用说明](https://prodocs.lceda.cn/cn/api/guide/invoke-apis.html)、[扩展 API 参考](https://prodocs.lceda.cn/cn/api/reference/pro-api.html)和嘉立创 EDA V4.1.128 的 `doc api --class-name <类名> --method-name <方法名>` 核实。在 Windows 半离线模式实测。以下均省略 `eda.`，表内给出脚本使用的重载。CLI 采用 `invoke --code-file <临时脚本> --args <JSON>`，以免整板参数超出命令行长度限制。
+
+| 调用 | 返回值及实测说明 |
+| --- | --- |
+| [`lib_Device.getByLcscIds(lcscIds: string, libraryUuid?: string, allowMultiMatch?: T)`](https://prodocs.lceda.cn/cn/api/reference/pro-api.lib_device.getbylcscids.html) | 传单个编号、`undefined`、`true` 后为 `Promise<ILIB_DeviceSearchItem[]>`，筛选精确匹配并检查唯一性。全离线无系统库。 |
+| [`lib_Symbol.getGeometry(symbolUuid: string, libraryUuid: string, subPartName?: string)`](https://prodocs.lceda.cn/cn/api/reference/pro-api.lib_symbol.getgeometry.html) | `Promise<ILIB_SymbolGeometry \| undefined>`，读取符号与引脚编号。必须有库 UUID。 |
+| `dmt_EditorControl.openDocument(documentUuid: string, splitScreenId?: string)`、`activateDocument(tabId: string)`、[`waitForDocumentReady(documentUuidOrTabId: string, timeoutMs?: number)`](https://prodocs.lceda.cn/cn/api/reference/pro-api.dmt_editorcontrol.waitfordocumentready.html) | 前者返回 `Promise<string \| undefined>`，后两者返回 `Promise<boolean>`。逐页打开、激活并等待就绪。 |
+| `dmt_SelectControl.getCurrentDocumentInfo()` | 异步读取 `IDMT_EditorDocumentItem`，核对 `uuid` 和 `parentProjectUuid`。 |
+| `sch_PrimitiveComponent.create(component: ILIB_DeviceSearchItem, x: number, y: number, subPartName?: string, rotation?: number, mirror?: boolean, addIntoBom?: boolean, addIntoPcb?: boolean)` | 异步取得 `ISCH_PrimitiveComponent`，失败停止。系统库查找结果须有库标识。实测传入 90° 和 270° 时，画布分别回读 270° 和 90°，放置表按画布角度填写，脚本转换。 |
+| [`sch_PrimitiveComponent.modify(primitiveId: string, property: ISCH_PrimitiveComponentModifyOptions)`](https://prodocs.lceda.cn/cn/api/reference/pro-api.sch_primitivecomponent.modify.html) | `Promise<ISCH_PrimitiveComponent \| undefined>`，用 `designator` 指定位号，修改后重新获取。 |
+| `sch_PrimitiveComponent.getAll(componentType?: ESCH_PrimitiveComponentType, allSchematicPages?: boolean)` | `Promise<ISCH_PrimitiveComponent[]>`。逐页传 `"part", false`，不假设未打开的页已加载。 |
+| [`sch_PrimitiveComponent.getAllPinsByPrimitiveId(primitiveId: string)`](https://prodocs.lceda.cn/cn/api/reference/pro-api.sch_primitivecomponent.getallpinsbyprimitiveid.html) | 异步取得引脚数组。保留 `pinNumber`、`pinName`、`pinType`、`x`、`y` 和 `rotation`，缺失引脚阻塞。 |
+| [`sch_Document.checkComponentOverlaps()`](https://prodocs.lceda.cn/cn/api/reference/pro-api.sch_document.checkcomponentoverlaps.html) | `Promise<ISCH_DocumentComponentOverlapResult>`，V4.1.118 起提供。检查当前页包围盒相交和漏检项。 |
+| [`sch_Document.save()`](https://prodocs.lceda.cn/cn/api/reference/pro-api.sch_document.save.html) | `Promise<boolean>`，无头会话中返回成功仍需独立重开核对落盘。 |
+
+`ISCH_PrimitiveComponent` 的无参 getter 使用 `getState_` 前缀。字符串字段有 `PrimitiveId`、`Designator`、`ManufacturerId`、`SupplierId`，后三者需检查缺失。数值字段为 `X`、`Y`、`Rotation`，布尔字段为 `Mirror`、`AddIntoBom`、`AddIntoPcb`。通过 `Component`、`Symbol`、`Footprint` 读取库对象标识。来源库 UUID 与工程库 UUID 可能不同，分别记录并对比同一工程保存前后结果。
+
 ## 系统器件库
 
 2026-12-18 核实并在 Windows 嘉立创 EDA 专业版 V4.1.128 实测。以下接口均为 Beta，其他版本未实机验证。

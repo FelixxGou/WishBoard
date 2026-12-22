@@ -21,7 +21,23 @@ const api = eda.dmt_Project;
 const deadline = Date.now() + readyTimeout;
 const pause = () => new Promise(resolve => setTimeout(resolve, 200));
 let projectId;
+// A folder project can already be opening via --path. Avoid racing a second open.
+if (localUuid && path.toLowerCase().endsWith(".eprj3") && typeof api.waitForReady === "function") {
+    const discoveryEnd = Date.now() + Math.min(3000, readyTimeout / 2);
+    do {
+        try {
+            if ((await api.getCurrentProjectInfo())?.uuid === localUuid) {
+                projectId = localUuid;
+                break;
+            }
+        } catch (e) {
+            if (!/DOCUMENT_NOT_READY|boardsArr/.test(String(e.code) + " " + e.message)) throw e;
+        }
+        await pause();
+    } while (Date.now() < discoveryEnd);
+}
 do {
+    if (projectId) break;
     if (localUuid && await api.openProject(localUuid)) {
         projectId = localUuid;
     } else if (await api.openProject(path)) {
@@ -152,9 +168,10 @@ def invoke_headless(executable, code, parameters, timeout, project_path=None):
 
     failure = None
     try:
+        source = ["--code-file", str(code)] if isinstance(code, Path) else ["--code", code]
         return run_cli(
             executable,
-            ["invoke", "--session", session_id, "--code", code,
+            ["invoke", "--session", session_id, *source,
              "--args", json.dumps(parameters), "--timeout", str((timeout + 5) * 1000)],
             timeout + 10,
         )

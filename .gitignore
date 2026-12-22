@@ -37,6 +37,8 @@
 /dist/
 design-state.json
 wishboard-init.json
+wishboard-placement.json
+placed-r[0-9]*/
 eda-r[0-9]*/
 .wishboard/
 

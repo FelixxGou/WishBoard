@@ -26,7 +26,12 @@ async function until(label, read) {
     throw new Error("Timed out waiting for " + label);
 }
 async function current() {
-    const pr = await api.getCurrentProjectInfo();
+    let pr;
+    try {
+        pr = await api.getCurrentProjectInfo();
+    } catch (e) {
+        if (!/DOCUMENT_NOT_READY|boardsArr/.test(String(e.code) + " " + e.message)) throw e;
+    }
     if (pr?.uuid && pr.uuid !== localUuid) throw new Error("Unexpected active project");
     return pr?.uuid ? pr.data : null;
 }

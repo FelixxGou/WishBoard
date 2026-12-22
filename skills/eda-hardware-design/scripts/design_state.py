@@ -572,28 +572,36 @@ class Project:
     def initialized_pages(self, relative):
         """Bind the initialized schematic to its pinout and track the actual page files."""
         directory = Path(relative).parts[0]
-        if not (directory.casefold().startswith("eda-r") and len(directory) >= 9 and directory[5:].isdigit()):
+        prefix, _, number = directory.casefold().partition("-r")
+        if prefix not in ("eda", "placed") or not number.isdigit() or len(number) < 4:
             return {}
         revision = self.current["pinout"]["revision"]
-        if directory != f"eda-r{revision:04d}":
+        if directory != f"{prefix}-r{revision:04d}":
             raise ValueError("Initialized project belongs to a different pinout revision")
-        receipt = self.file(f"{directory}/wishboard-init.json")
+        if prefix == "placed":
+            filename, status, field = "wishboard-placement.json", "components_placed", "placed_files"
+        else:
+            filename, status, field = "wishboard-init.json", "pages_initialized", "blank_files"
+        receipt = self.file(f"{directory}/{filename}")
         if not receipt.is_file():
-            raise ValueError("Missing initialization receipt. Inspect the retained project first")
+            raise ValueError(f"Missing initialization or placement receipt. Inspect {directory} first")
         data = load(receipt)
-        if (data.get("status") != "pages_initialized" or data.get("pinout_revision") != revision
-                or data.get("path") != relative or not data.get("blank_files")):
-            raise ValueError("Register the initialized .eprj3 file for this pinout, not a single page")
+        if (data.get("status") != status or data.get("pinout_revision") != revision
+                or data.get("path") != relative or not data.get(field)):
+            raise ValueError("Register the matching .eprj3 file for this pinout, not a single page")
+        if prefix == "placed" and data.get("placement_sha256") != self.read("bom")["placement_sha256"]:
+            raise ValueError("Placement copy belongs to a different design BOM")
         folder = self.root / directory
         pages = {file.relative_to(folder).as_posix() for file in folder.rglob("*.esch2")}
-        if pages != set(data["blank_files"]):
+        if pages != set(data[field]):
             raise ValueError("Schematic pages changed. Review missing, renamed or extra pages")
         files = {receipt.relative_to(self.root).as_posix(): checksum(receipt)}
-        for name, blank in data["blank_files"].items():
+        for name, original in data[field].items():
             key = self.artifact(folder / name)
             files[key] = checksum(self.file(key))
-            if files[key] == blank:
-                raise ValueError(f"Unchanged blank schematic page: {name}")
+            if files[key] == original:
+                stage = "blank" if prefix == "eda" else "placement-only"
+                raise ValueError(f"Unchanged {stage} schematic page: {name}")
         return files
 
     def record(self, folder, step, name, task=None):

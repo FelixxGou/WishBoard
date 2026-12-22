@@ -16,6 +16,8 @@ sys.path.insert(0, str(SCRIPTS))
 import bom
 import design_state
 import pinout_check
+import part_search
+import place
 import probe
 import schematic
 from requirements_check import fingerprint
@@ -390,7 +392,47 @@ class RevisionTests(unittest.TestCase):
         with self.assertRaises(probe.ProbeError):
             schematic.verify_pages(result, path, ["vcc"], created)
 
-    def board_to_pinout(self):
+    @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in EDA system library test")
+    def test_desktop_placement(self):
+        params = {"queries": ["C1523"], "exact": True, "limit": 5}
+        raw = probe.invoke_headless(probe.find_eda(None), part_search.SEARCH, params, 60)
+        catalog = part_search.catalog(raw, params["queries"], True)
+        catalog["catalog_sha256"] = fingerprint(catalog)
+        part, = catalog["items"]
+        self.brief["goal"] = "双页放置测试"
+        self.brief["requirements"][0].update(category="测试", statement="两颗同型号电容",
+            acceptance="复核位号和引脚", hardware=[{"role": "cap", "count": 2, "attributes": {}}])
+        self.plan["brief_sha256"] = fingerprint(self.brief)
+        self.part.update({key: part[key] for key in bom.IDENTITY})
+        self.part.update(role="cap", attributes={}, refs=["C17", "C18"], reason="双页验证")
+        self.approve_board()
+        checks = {key: {"refs": [], "evidence": "模拟测试", "missing": []}
+                  for key in ("power", "peripherals", "protection", "connectors", "assembly")}
+        self.generate("--coverage", self.write("coverage.json", checks),
+                      "--catalog", self.write("catalog.json", catalog))
+        pins = self.pins()
+        pins["devices"][0].update(ref="C17", mpn=part["mpn"])
+        pins["assignments"][0].update(ref="C17", direction="passive")
+        self.cli("record", "pinout", self.write("pinout.json", pins))
+        init = self.init_cli()
+        layout = {"placement_sha256": pins["placement_sha256"], "components": [
+            {"ref": ref, "page": page, "x": 300, "y": 500, "rotation": angle, "mirror": mirror}
+            for ref, page, angle, mirror in [("C17", "电源", 0, False), ("C18", "MCU", 90, True)]]}
+        args = ["--project", str(self.root), "--layout", str(self.write("layout.json", layout))]
+        output = StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            self.assertEqual(place.main(args), 0, output.getvalue())
+        result = json.loads(output.getvalue())
+        self.assertEqual(set(result["components"]), {"C17", "C18"})
+        self.assertEqual(len(result["components"]["C18"]["pins"]), 2)
+        self.assertFalse(result["schematic_complete"])
+        self.assertEqual(self.cli("status")["next"], "schematic")
+        self.assertIn("placement-only", self.cli("record", "schematic", result["path"], code=2)["error"])
+        self.assertIn("blank", self.cli("record", "schematic", init["path"], code=2)["error"])
+        with redirect_stderr(StringIO()):
+            self.assertEqual(place.main(args), 2)
+
+    def approve_board(self):
         stages = ["bom", "pinout", "schematic", "schematic_check", "rules",
                   "placement", "routing", "pcb_check", "fabrication"]
         flow = dict(zip(stages, (f"TASK-{i}" for i in range(1, 10))))
@@ -401,6 +443,9 @@ class RevisionTests(unittest.TestCase):
                               for i, stage in enumerate(stages)]
         self.selection["plan_sha256"] = fingerprint(self.plan)
         self.approve()
+
+    def board_to_pinout(self):
+        self.approve_board()
         self.generate(code=2)
         self.cli("complete", "TASK-1", self.write("note.md", {}), code=2)
         core = self.generate("--candidate")
