@@ -1,5 +1,6 @@
 {
   "brief_sha256": "",
+  "prototype_checks": [],
   "board_flow": {
     "bom": "",
     "pinout": "",

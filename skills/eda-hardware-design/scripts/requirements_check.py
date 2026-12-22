@@ -89,9 +89,56 @@ def check_hardware(rules, location, issues):
         check_properties(rule["attributes"], f"{label}.attributes", issues)
 
 
-def check_brief(brief):
-    check_fields(brief, BRIEF_FIELDS, "Design brief")
+def check_controls(brief, issues, managed):
+    controls = brief.get("controls", [])
+    if not isinstance(controls, list):
+        raise ValueError("controls must be an array")
+    roles = {rule["role"] for item in brief["requirements"] for rule in item.get("hardware", [])}
+    seen, states = set(), set()
+    for control in controls:
+        check_fields(control, {"role", "actions"}, "control")
+        role, actions = control["role"], control["actions"]
+        check_text(role, "control.role", issues)
+        if role not in roles or role in seen:
+            issues.append(f"{role}: unknown or repeated control role")
+        seen.add(role)
+        if not isinstance(actions, dict) or not actions:
+            raise ValueError(f"{role}: provide state and gesture actions")
+        states.update(actions)
+        gestures = set()
+        for state, values in actions.items():
+            check_text(state, "control.state", issues)
+            check_properties(values, f"{role}.{state}", issues)
+            if not values:
+                issues.append(f"{role}.{state}: actions missing")
+            gestures.update(values)
+        for state, values in actions.items():
+            if gestures - values.keys():
+                issues.append(f"{role}.{state}: missing gestures {sorted(gestures - values.keys())}")
+    for control in controls:
+        missing = states - control["actions"].keys()
+        if missing:
+            issues.append(f"{control['role']}: missing states {sorted(missing)}")
+    if (managed or "controls" in brief) and not brief["open_questions"]:
+        for role in sorted(roles - seen):
+            if re.search(r"按键|键$|(?:^|[_ -])(?:key|button|btn)(?:$|[_ -]|[0-9])", role, re.I):
+                issues.append(f"{role}: describe the button in controls")
+
+
+def check_brief(brief, *, managed=False):
+    check_fields(brief, BRIEF_FIELDS, "Design brief", {"specified", "controls"})
     issues = []
+    locks = brief.get("specified", {})
+    if not isinstance(locks, dict):
+        raise ValueError("specified must map designators to part fields")
+    for ref, part in locks.items():
+        if not re.fullmatch(r"[A-Z]+[1-9][0-9]*", ref):
+            raise ValueError(f"Invalid specified designator {ref!r}")
+        check_properties(part, f"specified.{ref}", issues)
+        if not {"lcsc", "mpn"}.intersection(part) or set(part) - {"manufacturer", "mpn", "lcsc", "package"}:
+            raise ValueError(f"{ref}: specify mpn or lcsc and optional manufacturer/package")
+        if "lcsc" in part and not re.fullmatch(r"C[1-9][0-9]*", part["lcsc"]):
+            raise ValueError(f"{ref}: invalid lcsc code")
     check_text(brief["goal"], "goal", issues)
     for field in ("requirements", "notes", "open_questions"):
         if not isinstance(brief[field], list):
@@ -119,6 +166,7 @@ def check_brief(brief):
         if item["priority"] not in ("必须", "偏好"):
             issues.append(f"{location}.priority must be 必须 or 偏好")
 
+    check_controls(brief, issues, managed)
     questions = brief["open_questions"]
     result = {
         "ok": not issues and not questions,
@@ -132,7 +180,8 @@ def check_brief(brief):
 
 def changed_fields(previous, current):
     """Report edits without copying the contents of either brief into logs."""
-    changes = [key for key in ("goal", "notes") if previous[key] != current[key]]
+    changes = [key for key in ("goal", "notes", "open_questions", "specified", "controls")
+               if previous.get(key) != current.get(key)]
     before = {item["id"]: item for item in previous["requirements"]}
     after = {item["id"]: item for item in current["requirements"]}
     for ref, item in before.items():

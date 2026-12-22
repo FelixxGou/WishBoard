@@ -270,11 +270,12 @@ def build(brief, plan, selection, catalog=None, provided=None):
     if uncovered:
         issues.append(f"BOM task requirements not covered: {sorted(uncovered)}")
     locks = selection["specified"]
+    check_locks(brief.get("specified", {}), placements, issues)
     check_locks(locks, placements, issues)
     if provided is not None:
         check_locks(provided, placements, issues)
     rows = list(groups.values())
-    specified_refs = locks.keys() | (provided or {}).keys()
+    specified_refs = locks.keys() | (provided or {}).keys() | brief.get("specified", {}).keys()
     for row in rows:
         row["specified_refs"] = sorted(set(row["refs"]) & specified_refs)
         row["per_board"] = len(row["refs"])
@@ -312,10 +313,10 @@ def write_csv(path, result):
         raise ValueError("Cannot export invalid BOM")
     with path.open("x", encoding="utf-8-sig", newline="") as handle:
         writer = csv.writer(handle)
-        writer.writerow((*COLUMNS, "stage", "revision"))
+        writer.writerow((*COLUMNS, "stage", "revision", "grade"))
         for row in result["items"]:
             writer.writerow([cell(row[key]) for key in COLUMNS] +
-                            [result["stage"], result.get("revision", "")])
+                            [result["stage"], result.get("revision", ""), result.get("grade", "preview")])
 
 
 def main():

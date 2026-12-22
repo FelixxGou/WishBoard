@@ -1,6 +1,6 @@
 """Regression tests for reviewed revisions and read-only EDA preflight."""
 
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
@@ -13,6 +13,8 @@ from unittest.mock import patch
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills/eda-hardware-design/scripts"
 sys.path.insert(0, str(SCRIPTS))
 import bom
+import design_state
+import pinout_check
 import probe
 from requirements_check import fingerprint
 
@@ -23,7 +25,7 @@ class RevisionTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         self.brief = {
-            "goal": "音频采集板", "notes": [], "open_questions": [],
+            "goal": "音频采集板", "specified": {}, "notes": [], "open_questions": [],
             "requirements": [{
                 "id": "REQ-1", "category": "音频", "priority": "必须",
                 "statement": "两颗同型号数字麦克风", "acceptance": "核对型号和输出接口",
@@ -55,20 +57,308 @@ class RevisionTests(unittest.TestCase):
         self.assertEqual(p.returncode, code, p.stderr + p.stdout[:500])
         return json.loads(p.stderr if code == 2 else p.stdout)
 
+    def decide(self, action, digest):
+        output = StringIO()
+        with patch.object(sys, "argv", ["design_state", "--project", str(self.root), action, digest]), \
+                patch("project_review.decision", return_value={"method": "simulated"}) as decision, \
+                redirect_stdout(output):
+            self.assertEqual(design_state.main(), 0)
+        decision.assert_called_once()
+        return json.loads(output.getvalue())
+
+    def pins(self):
+        status = self.cli("status")
+        result = json.loads((self.root / status["current"]["bom"]["path"]).read_text(encoding="utf-8"))
+        return {"placement_sha256": result["placement_sha256"], "nets": ["CLK"],
+                "devices": [{"ref": "MIC1", "mpn": "DM1", "source": "数据手册表 1",
+                             "pads": [{"pad": "1", "resource": "GPIO1",
+                                       "functions": ["clock"], "reserved": False}]}],
+                "assignments": [{"ref": "MIC1", "pad": "1", "function": "clock",
+                                 "net": "CLK", "direction": "in"}]}
+
     def approve(self):
         review = self.cli("propose", self.write("brief.json", self.brief))
-        self.cli("confirm", review["brief_sha256"])
-        self.cli("approve", self.write("plan.json", self.plan), fingerprint(self.plan))
+        self.decide("confirm", review["brief_sha256"])
+        plan = self.cli("plan", self.write("plan.json", self.plan))
+        self.decide("approve", plan["plan_sha256"])
 
     def generate(self, *args, code=0):
         return self.cli("bom", self.write("selection.json", self.selection), *args, code=code)
 
+    def test_receipt_is_reused_without_opening_another_dialog(self):
+        draft = self.cli("propose", self.write("brief.json", self.brief))
+        first = self.decide("confirm", draft["brief_sha256"])
+        self.assertTrue(first["recorded"])
+        self.assertEqual(first["next"], "plan")
+        same = self.cli("confirm", draft["brief_sha256"])
+        self.assertTrue(same["already_recorded"])
+        self.assertEqual(same["revision"], first["revision"])
+        plan = self.cli("plan", self.write("plan.json", self.plan))
+        result = self.decide("approve", plan["plan_sha256"])
+        self.assertEqual(result["next"], "bom")
+        again = self.cli("approve", plan["plan_sha256"])
+        self.assertEqual(result["decision"], again["decision"])
+        self.assertEqual(result["revision"], again["revision"])
+
+    def test_review_decline_and_failed_publication_do_not_advance(self):
+        draft = self.cli("propose", self.write("brief.json", self.brief))
+        for func, error in (("project_review.decision", ValueError("declined")),
+                            ("design_state.os.replace", OSError("save failed"))):
+            with patch.object(sys, "argv", ["design_state", "--project", str(self.root),
+                                             "confirm", draft["brief_sha256"]]), \
+                    patch("project_review.decision", return_value={"method": "simulated"}), \
+                    patch(func, side_effect=error), redirect_stderr(StringIO()):
+                self.assertEqual(design_state.main(), 2)
+            status = self.cli("status")
+            self.assertEqual(list(status["current"]), ["proposal"])
+            self.assertEqual(status["revision"], draft["revision"])
+
+    def test_review_sections_and_key_states(self):
+        item = self.brief["requirements"][0]
+        item["hardware"].append({"role": "功能键", "count": 1, "attributes": {}})
+        self.cli("propose", self.write("brief.json", self.brief), code=1)
+        self.brief["controls"] = [{"role": "功能键", "actions": {
+            "待机": {"短按": "启动", "长按": "设置"}, "工作": {"短按": "停止"}}}]
+        result = self.cli("propose", self.write("brief.json", self.brief), code=1)
+        self.assertIn("长按", str(result["issues"]))
+        self.brief["controls"][0]["actions"]["工作"]["长按"] = "禁用"
+        draft = self.cli("propose", self.write("brief.json", self.brief))
+        text = (self.root / draft["review"]).read_text(encoding="utf-8")
+        for label in ("同一型号", "功能键", "长按 → 禁用", "验收"):
+            self.assertIn(label, text)
+        self.assertNotIn('{"role"', text)
+
+    def test_new_project_never_reuses_old_root(self):
+        self.approve()
+        self.cli("init", code=2)
+        with tempfile.TemporaryDirectory() as parent:
+            path = Path(parent) / "new"
+            project = design_state.Project(path, new=True)
+            self.assertEqual(project.current, {})
+            self.assertTrue(path.is_dir())
+            self.assertNotIn("specified", project.state)
+            with self.assertRaisesRegex(ValueError, "unused"):
+                design_state.Project(path, new=True)
+        self.assertIn("plan", self.cli("status")["current"])
+
+    def test_source_conflicts_are_deduplicated_with_evidence(self):
+        self.approve()
+        self.write("a.txt", {})
+        row = {"file": "a.txt", "version": "A", "part": "DM1", "page": "1",
+               "field": "mode", "value": "X", "kind": "spec"}
+        catalog = self.cli("sources", self.write("index.json", [row, dict(
+            row, page="2", kind="reference", value="Y")]))
+        self.generate("--candidate")
+        result = self.cli("status")
+        self.assertEqual(result["report"].count(catalog["issues"][0]), 1)
+        self.assertEqual(len(result["blockers"]), 1)
+        self.assertEqual(len(result["blockers"][0]["evidence"]), 2)
+        self.assertEqual(result["blockers"][0]["blocks"], "设计 BOM")
+        self.assertIn("参考", result["report"])
+
+    def test_prototype_exception_bound_to_reviewed_source_and_stage(self):
+        self.write("a.txt", {})
+        row = {"file": "a.txt", "version": "A", "part": "DM1", "page": "1",
+               "field": "mode", "value": None}
+        index = self.cli("sources", self.write("index.json", [row]))
+        self.plan["prototype_checks"] = [{
+            "source_sha256": index["source_sha256"], "issue": index["issues"][0],
+            "decision": "试制样机保留两种装配", "task_id": "TASK-2",
+            "risk": "可能无法进入调试模式", "verification": "测试两种启动顺序并记录结果"}]
+        self.selection["plan_sha256"] = fingerprint(self.plan)
+        self.approve()
+        self.assertEqual(self.cli("status")["blockers"][0]["blocks"], "生产 BOM")
+        self.assertIn("prototype_checks", self.generate())
+        self.assertIn("Prototype", self.generate("--grade", "production", code=2)["error"])
+        self.cli("sources", self.write("index.json", [dict(row, version="B")]))
+        self.assertEqual(self.cli("status")["blockers"][0]["blocks"], "设计 BOM")
+        self.assertIn("Source issues", self.generate(code=2)["error"])
+        self.cli("plan", self.root / "plan.json", code=2)
+
+    def test_interactive_only_and_bound_review(self):
+        draft = self.cli("propose", self.write("brief.json", self.brief))
+        self.assertIn("Interactive", self.cli("confirm", draft["brief_sha256"], code=2)["error"])
+        self.assertNotIn("brief", self.cli("status")["current"])
+        self.decide("confirm", draft["brief_sha256"])
+        self.cli("approve", fingerprint(self.plan), code=2)
+        proposal = self.cli("plan", self.write("plan.json", self.plan))
+        md = self.root / proposal["review"]
+        text = md.read_text(encoding="utf-8")
+        for row in self.plan["tasks"]:
+            self.assertIn(row["title"], text)
+            self.assertIn(row["id"], text)
+        self.plan["tasks"][0]["title"] = "新任务"
+        self.cli("approve", fingerprint(self.plan), code=2)
+        self.cli("approve", proposal["plan_sha256"], code=2)
+        md.write_text("different plan", encoding="utf-8")
+        self.assertIn("modified", self.cli("approve", proposal["plan_sha256"], code=2)["error"])
+
+    def test_open_questions_are_archived_and_visible(self):
+        self.brief["open_questions"] = ["接口未确认"]
+        draft = self.cli("propose", self.write("draft.json", self.brief), code=1)
+        self.assertEqual(draft["next"], "clarify")
+        self.assertIn("接口未确认", self.cli("status")["report"])
+        self.cli("confirm", fingerprint(self.brief), code=2)
+        self.brief["open_questions"] = []
+        updated = self.cli("propose", self.write("new.json", self.brief))
+        self.assertEqual(updated["impact"]["previous_questions"], ["接口未确认"])
+        self.assertIn("open_questions", updated["impact"]["draft_changes"])
+
+    def test_brief_locks_apply_to_first_candidate(self):
+        self.brief["specified"] = {"MIC1": {"mpn": "DM1"}}
+        self.plan["brief_sha256"] = fingerprint(self.brief)
+        self.selection["plan_sha256"] = fingerprint(self.plan)
+        self.approve()
+        self.part["mpn"] = "OTHER"
+        self.assertIn("specified", str(self.generate("--candidate", code=1)))
+        self.part["mpn"] = "DM1"
+        self.assertIn("MIC1", self.generate("--candidate")["specified"])
+
+    def test_candidate_cannot_drop_first_specified_part(self):
+        self.approve()
+        self.selection["specified"] = {"MIC1": {"mpn": "DM1"}}
+        self.generate("--candidate")
+        self.selection["specified"] = {}
+        self.part["mpn"] = "OTHER"
+        self.assertIn("omitted", str(self.generate("--candidate", code=1)))
+        self.cli("cancel")
+        self.generate(code=1)
+
+    def test_evidence_and_progress(self):
+        self.plan["tasks"][1]["depends_on"] = []
+        self.plan["tasks"][0]["depends_on"] = ["TASK-2"]
+        self.selection.update(plan_sha256=fingerprint(self.plan), completed=["TASK-2"])
+        self.approve()
+        self.generate(code=2)
+        self.cli("complete", "TASK-2", self.write("review.json", {"checked": True}))
+        self.generate("--candidate")
+        self.cli("record", "pinout", self.write("free.md", {}), code=2)
+        status = self.cli("status")
+        self.assertEqual(status["completed"], ["TASK-2"])
+        self.assertIn("TASK-1 · 选型 · 未完成", status["report"])
+        self.assertEqual((self.root / status["progress"]).read_text(encoding="utf-8"), status["report"])
+        self.generate()
+        self.cli("record", "pinout", self.root / "free.md", code=2)
+
+    def test_source_conflict_blocks_publication(self):
+        self.approve()
+        self.write("spec.txt", {"voltage": "3.3"})
+        row = {"file": "spec.txt", "part": "DM1", "page": "1", "version": "A",
+               "field": "voltage", "value": "3.3"}
+        index = [row, dict(row, page="2", value="5"), dict(row, field="timing", value=None)]
+        result = self.cli("sources", self.write("sources.json", index))
+        self.assertEqual(len(result["issues"]), 2)
+        self.assertEqual(len(self.generate("--candidate")["pending"]), 2)
+        self.generate("--resolved", "缺少证据", code=2)
+        self.cli("sources", self.write("sources.json", [row]), code=2)
+        self.cli("sources", self.root / "sources.json", "--resolved", "已核对修订版")
+        self.generate()
+        self.write("spec.txt", {})
+        self.cli("status", code=2)
+
+    def test_pinout_conflicts_and_scope(self):
+        self.approve()
+        result = self.generate()
+        data = self.pins()
+        self.assertTrue(pinout_check.check_pinout(result, data)["ok"])
+        data["assignments"].append(dict(data["assignments"][0], pad="2", direction="out"))
+        data["assignments"][0]["direction"] = "out"
+        data["devices"][0]["pads"].append(dict(data["devices"][0]["pads"][0], pad="2", reserved=True))
+        data["nets"].append("DATA")
+        data["placement_sha256"] = "stale"
+        issues = self.cli("record", "pinout", self.write("bad.json", data), code=1)["issues"]
+        for keyword in ("duplicate", "reserved", "DATA", "different BOM", "drivers"):
+            self.assertIn(keyword, str(issues))
+        self.assertNotIn("pinout", self.cli("status")["current"])
+
+    def test_grade_coverage_and_netlist(self):
+        stages = ["bom", "pinout", "schematic", "schematic_check", "rules",
+                  "placement", "routing", "pcb_check", "fabrication"]
+        flow = dict(zip(stages, (f"TASK-{i}" for i in range(1, 10))))
+        self.plan["board_flow"] = flow
+        template = self.plan["tasks"][0]
+        self.plan["tasks"] = [dict(template, id=flow[stage], title=stage,
+                                  depends_on=[flow[stages[i-1]]] if i else [])
+                              for i, stage in enumerate(stages)]
+        self.selection["plan_sha256"] = fingerprint(self.plan)
+        self.approve()
+        self.generate(code=2)
+        self.cli("complete", "TASK-1", self.write("note.md", {}), code=2)
+        core = self.generate("--candidate")
+        self.assertEqual(core["grade"], "core")
+        self.generate("--grade", "core", code=2)
+        checks = {k: {"refs": [], "evidence": "模拟资料，不涉及", "missing": []}
+                  for k in ("power", "peripherals", "protection", "connectors", "assembly")}
+        checks["peripherals"]["missing"] = ["补偏置"]
+        self.generate("--coverage", self.write("groups.json", checks), code=2)
+        checks["peripherals"]["missing"] = []
+        coverage = self.write("groups.json", checks)
+        self.assertEqual(self.generate("--coverage", coverage)["grade"], "design")
+        self.cli("record", "pinout", self.write("pins.json", self.pins()))
+        self.cli("record", "schematic", self.write("a.esch2", {"review": "example"}))
+        net = {"version": "2.0.0", "components": {
+            ref: {"props": {"Designator": ref}, "pinInfoMap": {"1": {"number": "1", "net": "CLK"}}}
+            for ref in self.part["refs"]}}
+        requirements = {"components": self.part["refs"], "nc": [],
+                        "nets": {"CLK": [{"ref": ref, "pin": "1"} for ref in self.part["refs"]]}}
+        flags = ["--coverage", coverage, "--connections", self.write("nets.json", requirements),
+                 "--netlist", self.write("board.enet", net)]
+        self.cli("complete", "TASK-4", self.write("review.md", {}), code=2)
+        result = self.generate("--grade", "schematic", *flags)
+        self.assertTrue(result["coverage"]["checked_against_netlist"])
+        self.generate("--grade", "production", *flags, code=2)
+        self.cli("record", "pcb", self.write("a.epcb2", {"review": "example"}), code=2)
+        for n in range(4, 9):
+            self.cli("complete", f"TASK-{n}", self.write(f"review-{n}.json", {"checked": n}))
+        self.cli("record", "pcb", self.root / "a.epcb2")
+        self.cli("complete", "TASK-9", self.write("package.txt", {}), code=2)
+        self.assertEqual(self.generate("--grade", "production", *flags)["grade"], "production")
+        self.cli("complete", "TASK-9", self.root / "package.txt")
+        self.assertEqual(len(self.cli("status")["completed"]), 9)
+        net["components"]["MIC1"]["pinInfoMap"]["1"]["net"] = "WRONG"
+        self.write("board.enet", net)
+        self.generate("--grade", "production", *flags, code=2)
+        self.generate("--coverage", coverage)
+        state = self.cli("status")
+        self.assertEqual(state["completed"], ["TASK-1", "TASK-2"])
+        self.assertNotIn("pcb", state["current"])
+        self.assertNotIn("schematic", state["current"])
+
+    def test_legacy_project_needs_new_review(self):
+        self.approve()
+        self.selection["specified"] = {"MIC1": {"mpn": "DM1"}}
+        self.generate("--candidate")
+        state = json.loads((self.root / "design-state.json").read_text(encoding="utf-8"))
+        for key in ("brief", "plan"):
+            del state["current"][key]["decision"]
+        del state["specified"]
+        self.write("design-state.json", state)
+        self.write(f".wishboard/r{state['revision']:04d}/design-state.json", state)
+        status = self.cli("status")
+        self.assertEqual(status["next"], "review_legacy")
+        self.assertEqual(status["completed"], [])
+        self.assertIn("MIC1", status["specified"])
+        self.generate(code=2)
+        self.approve()
+        self.selection["specified"] = {}
+        self.generate("--candidate", code=1)
+
+    def test_project_root_and_report_integrity(self):
+        self.approve()
+        status = self.cli("status")
+        sub = self.root / "nested"
+        sub.mkdir()
+        with self.assertRaisesRegex(ValueError, "nested"):
+            design_state.Project(sub)
+        self.write(status["progress"], {})
+        self.assertIn("progress report", self.cli("status", code=2)["error"])
+
     def test_change_impact_and_invalidation(self):
         self.approve()
         self.generate()
-        for stage in ("pinout", "schematic", "pcb"):
-            self.write(stage, {})
-            self.cli("record", stage, stage)
+        self.cli("record", "pinout", self.write("pins.json", self.pins()))
+        for stage, ext in (("schematic", ".esch2"), ("pcb", ".epcb2")):
+            self.cli("record", stage, self.write(stage + ext, {}))
         self.brief["requirements"][0].update(statement="四颗模拟麦克风", hardware=[
             {"role": "mic", "count": 4, "attributes": {"output": "analog"}}])
         proposal = self.cli("propose", self.write("new.json", self.brief))
@@ -77,12 +367,12 @@ class RevisionTests(unittest.TestCase):
         self.assertIn("REQ-1.hardware", proposal["impact"]["changes"])
         self.generate(code=2)
         self.cli("confirm", self.plan["brief_sha256"], code=2)
-        self.cli("confirm", proposal["brief_sha256"])
+        self.decide("confirm", proposal["brief_sha256"])
         status = self.cli("status")
         self.assertEqual(list(status["current"]), ["brief"])
         self.assertEqual({e["stage"] for e in status["stale"]},
                          {"brief", "plan", "bom", "pinout", "schematic", "pcb"})
-        self.cli("approve", self.root / "plan.json", fingerprint(self.plan), code=1)
+        self.cli("plan", self.root / "plan.json", code=1)
 
     def test_bad_candidate_preserves_current_and_blocks_downstream(self):
         self.approve()
@@ -138,7 +428,7 @@ class RevisionTests(unittest.TestCase):
         self.part["quote"] = {"source": "示例行 1", "date": "2025-01-01", "quantity": 4,
                               "unit_cny": "2", "stock": 10}
         self.generate()
-        self.cli("record", "pinout", self.write("pins.json", {}))
+        self.cli("record", "pinout", self.write("pins.json", self.pins()))
         self.part["quote"]["unit_cny"] = "1"
         candidate = self.generate("--candidate")
         self.assertEqual(candidate["comparison"]["per_board_delta_cny"], "-2")
@@ -181,8 +471,8 @@ class RevisionTests(unittest.TestCase):
         self.selection.update(specified={}, plan_sha256=fingerprint(self.plan))
         self.assertIn("omitted", str(self.generate(code=1)))
         self.brief["notes"].append("取消 MIC1 指定型号")
-        proposal = self.cli("propose", self.write("new.json", self.brief))
-        self.cli("confirm", proposal["brief_sha256"], "--release", "MIC1")
+        proposal = self.cli("propose", self.write("new.json", self.brief), "--release", "MIC1")
+        self.decide("confirm", proposal["brief_sha256"])
         self.assertEqual(self.cli("status")["specified"], {})
 
     def test_legacy_preview_and_state_integrity(self):

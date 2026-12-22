@@ -1,0 +1,12 @@
+{
+  "placement_sha256": "",
+  "devices": [
+    {"ref": "", "mpn": "", "source": "", "pads": [
+      {"pad": "", "resource": "", "functions": [], "reserved": false}
+    ]}
+  ],
+  "nets": [],
+  "assignments": [
+    {"ref": "", "pad": "", "function": "", "net": "", "direction": ""}
+  ]
+}

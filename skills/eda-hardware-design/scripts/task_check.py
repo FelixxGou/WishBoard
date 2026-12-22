@@ -100,7 +100,7 @@ def check_plan(brief, plan):
     if not review["ok"]:
         return {**review, "source": "requirements"}
 
-    check_fields(plan, {"brief_sha256", "board_flow", "tasks"}, "Task plan")
+    check_fields(plan, {"brief_sha256", "board_flow", "tasks"}, "Task plan", {"prototype_checks"})
     digest = plan["brief_sha256"]
     if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError("brief_sha256 must be the 64 lowercase hex digits from the confirmed brief")
@@ -136,6 +136,21 @@ def check_plan(brief, plan):
         for parent in task["depends_on"]:
             if parent not in tasks:
                 issues.append(f"{key} depends on unknown task {parent!r}")
+
+    checks = plan.get("prototype_checks", [])
+    if not isinstance(checks, list):
+        raise ValueError("prototype_checks must be an array")
+    seen = set()
+    for row in checks:
+        keys = {"source_sha256", "issue", "task_id", "decision", "risk", "verification"}
+        check_fields(row, keys, "prototype_checks")
+        for key in sorted(keys):
+            check_text(row[key], f"prototype_checks.{key}", issues)
+        if not re.fullmatch(r"[a-f0-9]{64}", row["source_sha256"]):
+            issues.append("Invalid prototype source digest")
+        if row["task_id"] not in tasks or row["issue"] in seen:
+            issues.append("Unknown prototype verification task or duplicate issue")
+        seen.add(row["issue"])
 
     omitted_preferences = []
     for ref, priority in requirements.items():

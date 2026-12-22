@@ -1,0 +1,27 @@
+{
+  "power": {
+    "refs": [],
+    "evidence": "",
+    "missing": []
+  },
+  "peripherals": {
+    "refs": [],
+    "evidence": "",
+    "missing": []
+  },
+  "protection": {
+    "refs": [],
+    "evidence": "",
+    "missing": []
+  },
+  "connectors": {
+    "refs": [],
+    "evidence": "",
+    "missing": []
+  },
+  "assembly": {
+    "refs": [],
+    "evidence": "",
+    "missing": []
+  }
+}

@@ -1,5 +1,5 @@
 # WishBoard
-面向 Codex 的嘉立创 EDA 专业版硬件设计 Skill，支持自然语言需求澄清、任务规划与批准、器件选型与初版 BOM、工程探测和原理图网表语义校验。
+面向 Codex 的嘉立创 EDA 专业版硬件设计 Skill，支持自然语言需求澄清、任务规划与批准、资料索引、器件选型与分级 BOM、引脚分配校验、进度报告、工程探测和原理图网表语义校验。
 
 #嘉立创EDA AI生态热身赛
 
@@ -9,7 +9,7 @@
 
 各客户端均从 [skills/eda-hardware-design/SKILL.md](skills/eda-hardware-design/SKILL.md) 所在目录安装 Skill，并保留相对目录结构。
 
-> This skill should be used when the user wants to design a circuit board, turn a hardware idea into testable requirements (硬件需求澄清、设计需求书), plan hardware tasks and dependencies (硬件任务规划、任务列表批准), or use 嘉立创EDA、立创EDA or EasyEDA Pro for 原理图、PCB、布线、网表、DRC、ERC、选型、BOM or project inspection.
+> This skill should be used when the user wants to design a circuit board, turn a hardware idea into testable requirements (硬件需求澄清、设计需求书), plan hardware tasks and dependencies (硬件任务规划、任务列表批准), review hardware project progress or pin assignments (硬件项目进度、引脚分配、引脚冲突), or use 嘉立创EDA、立创EDA or EasyEDA Pro for 原理图、PCB、布线、网表、DRC、ERC、选型、BOM or project inspection.
 
 ### Codex
 
@@ -53,15 +53,30 @@ python skills/eda-hardware-design/scripts/task_check.py --requirements "<设计�
 
 ## 项目版本与变更
 
+新设计使用独立目录，只引用当前项目的资料。首次建档可用下面的命令创建新目录。若目录已存在，命令会停止。接续已有项目时使用 `status`，不按产品名称猜测要打开的工程。
+
+```shell
+python skills/eda-hardware-design/scripts/design_state.py --project "<尚未创建的设计目录>" init
+```
+
+正式设计用同一个项目根目录。Skill 从需求和任务 JSON 生成审阅表，不需要用户手写文件。需求提案和计划提案分别经 `propose`、`plan` 归档，确认和批准只读取对应版本。未解决的问题会保留在草稿里。指定型号从需求书的 `specified` 开始核对。
+
+本机审阅窗口用目录和分组正文展示需求、验收、器件约束及任务依赖。含实体键的项目用 `controls` 逐个核对各状态下的短按、长按和禁用行为，见[按键与互斥状态](skills/eda-hardware-design/references/requirements.md)。
+
+需求确认和任务批准各操作一次。Skill 在当前会话等待弹窗结果，写入并回读成功后直接按依赖继续，无需在聊天中再次确认同一版。中断后可凭同版指纹读取审批记录。关闭、拒绝或保存失败时不推进。窗口使用 Python 标准库 Tkinter 并需系统安装 Tk。无图形环境时可在本地交互终端审阅。不接受管道自动通过。审批记录用于追踪版本，不能认证用户身份。交付签字单独进行。
+
+旧项目出现 `review_legacy` 时，先核对旧版资料，补齐指定料与硬件规则，再重新审阅需求和计划。保留历史版本，不能沿用旧版自动登记的批准。
+
 用自然语言说明修改意图即可。例如「保留现在的双麦，先比较四麦方案的成本」。Skill 会保留生效版，单独列出候选与冲突。明确的数量、接口、按键用途和指定料按结构化规则核对。改变已确认要求时，先展示受影响的任务和位号。确认新版后，旧计划、BOM 及已登记的下游文件失效，需重新批准计划。
 
 项目状态保存在仓库外的 `design-state.json` 和 `.wishboard/`，换电脑时连同设计文件一起迁移。下面的命令用于查看状态。提案、确认、批准、候选和文件登记见[项目状态与换版](skills/eda-hardware-design/references/design-state.md)。
 
 ```shell
 python skills/eda-hardware-design/scripts/design_state.py --project "<设计目录>" status
+python skills/eda-hardware-design/scripts/design_state.py --project "<设计目录>" report
 ```
 
-## 器件选型与初版 BOM（完整流程未测试）
+## 器件选型与分级 BOM（完整流程未测试）
 
 **真实项目全流程未测试。** 尚未用用户提供的实际清单、规格书和报价完成从选型对话到 BOM 导出的验收。
 
@@ -72,14 +87,25 @@ python skills/eda-hardware-design/scripts/design_state.py --project "<设计目�
 ```shell
 python skills/eda-hardware-design/scripts/part_search.py --keyword ESP32-S3 --limit 5
 python skills/eda-hardware-design/scripts/part_search.py --lcsc C1523 C2913192 --output "<新查库结果路径>"
-python skills/eda-hardware-design/scripts/design_state.py --project "<设计目录>" bom "<选型文件>" --catalog "<查库结果路径>" --provided "<指定料 CSV>"
+python skills/eda-hardware-design/scripts/design_state.py --project "<设计目录>" bom "<选型文件>" --catalog "<查库结果路径>" --provided "<指定料 CSV>" --coverage "<覆盖检查 JSON>"
 ```
 
-已记录需求确认和任务批准后运行。加 `--candidate` 可独立比较候选，`--provided` 可选，用于按位号锁定指定料。校验通过后自动归档 JSON 和 CSV。保留带指纹的原始查库快照，在选型文件单列补充来源。缺价只报已报价小计和覆盖情况，库存不足会告警。价格和库存需另附带日期与来源的资料。结果用于设计复核，不下单、不修改工程。独立 `bom.py` 用于预检和旧版回放。
+已记录需求确认、任务批准和前置任务证据后运行。收到图纸先用 `sources` 登记版本、页码和冲突。整板设计 BOM 还需核对供电、外围、保护、连接器和装配。核心候选、初版设计、原理图、生产四个等级的输入见[校验指南](skills/eda-hardware-design/references/verification.md)。加 `--candidate` 可独立比较候选，`--provided` 可选，用于按位号锁定指定料。校验通过后自动归档 JSON 和 CSV。保留带指纹的原始查库快照，在选型文件单列补充来源。缺价只报已报价小计和覆盖情况，库存不足会告警。价格和库存需另附带日期与来源的资料。结果用于设计复核，不下单、不修改工程。独立 `bom.py` 用于预检和旧版回放。
 
-Windows、Python 3.11.15、Codex CLI `0.179.0-alpha.5.1` 已验证新版 Skill 发现、启用和描述解析。27 项回归测试通过。嘉立创 EDA V4.1.128 已实测精确查库和快照指纹。脚本只能核对录入的规则与属性，仍需人工核对资料、兼容性和实际设计。
+Windows、Python 3.11.15、Codex CLI `0.179.0` 已验证新版 Skill 发现、启用和描述解析。43 项回归测试通过。已在 Windows 上用示例数据检查 Tk 审阅窗口显示。登录后的 Codex 弹窗续接与真实整板流程未实机验证。嘉立创 EDA V4.1.128 已实测精确查库和快照指纹。脚本只能核对录入的规则与属性，仍需人工核对资料、兼容性和实际设计。
 
 已有局部验证记录。在 Windows、Python 3.11、嘉立创 EDA 专业版 V4.1.128 上核对了关键词搜索和两个 C 编号的精确查询，并用真实查询结果与模拟定制件检查了数量合并、JSON 和 CSV 导出。
+
+## 引脚校验与进度
+
+有效设计 BOM 发布后，按[引脚模板](skills/eda-hardware-design/assets/pinout.template.json)整理实际封装、手册出处、资源、功能、网络和引脚方向。脚本检查已声明范围内的焊盘、GPIO、保留脚、功能和网络冲突。正式登记时再次校验并生成引脚表。原理图和生产阶段继续比对实际网表。仍需人工核对手册、电气兼容性及装配。当前不自动绘图或布线。
+
+```shell
+python skills/eda-hardware-design/scripts/pinout_check.py --bom "<当前 bom.json>" --pinout "<引脚 JSON>"
+python skills/eda-hardware-design/scripts/design_state.py --project "<设计目录>" record pinout "<项目内引脚 JSON>"
+```
+
+每次有效状态更新都会归档 `progress.md`。同一资料问题合并列出候选和资料索引两个来源。未解决的差异默认阻塞设计 BOM。仅在明确选择试制方案后，可在任务计划中按问题和资料版本提交 `prototype_checks`，列出风险与验证条件。经单独批准的试制例外只适用于样机设计，仍会阻止生产 BOM。资料变更后需重新核对。用 `report` 查看当前阶段、已登记证据、阻塞和失效文件。只有候选 BOM 时不能登记正式引脚表。
 
 ## EDA 探测
 

@@ -12,7 +12,10 @@ import sys
 import tempfile
 
 import bom
-from requirements_check import changed_fields, check_brief, fingerprint, read_json
+import netlist_check
+import project_review
+from pinout_check import check_pinout, positions
+from requirements_check import changed_fields, check_brief, check_fields, fingerprint, read_json
 from task_check import check_plan
 
 
@@ -40,7 +43,7 @@ def impact(previous, proposed, plan, result):
     old = {item["id"]: item for item in previous["requirements"]}
     new = {item["id"]: item for item in proposed["requirements"]}
     ids = {key for key in old.keys() | new.keys() if old.get(key) != new.get(key)}
-    global_change = any(previous[key] != proposed[key] for key in ("goal", "notes"))
+    global_change = any(previous.get(k) != proposed.get(k) for k in ("goal", "notes", "specified", "controls"))
     tasks = plan.get("tasks", [])
     affected = {t["id"] for t in tasks if global_change or ids.intersection(t["requirement_ids"])}
     while True:
@@ -59,14 +62,6 @@ def costs(result):
     return {key: result[key] for key in (
         "boards", "priced_lines", "line_count", "priced_subtotal_cny", "unpriced", "total_cny"
     )} | {"per_board_cny": str(Decimal(total) / result["boards"]) if total is not None else None}
-
-
-def positions(result):
-    return {
-        ref: {k: item[k] for k in (*bom.IDENTITY, "footprint", "footprint_uuid", "device_uuid")}
-        | {"role": trace["role"], "attributes": trace["attributes"]}
-        for item in result["items"] for trace in item["trace"] for ref in trace["refs"]
-    }
 
 
 def compare(previous, result):
@@ -89,16 +84,22 @@ def compare(previous, result):
 
 
 class Project:
-    def __init__(self, root):
-        self.root = root.resolve(strict=True)
+    def __init__(self, root, *, new=False):
+        self.root = root.resolve(strict=not new)
         source = Path(__file__).resolve().parents[1]
         repo = source.parents[1]
-        if not self.root.is_dir():
-            raise ValueError("--project must be a directory")
         if self.root.is_relative_to(source) or (
                 (repo / "HANDOFF.md").is_file() and self.root.is_relative_to(repo)):
             raise ValueError("Use a project directory outside the Skill repository")
         self.path = self.root / STATE
+        if any((parent / STATE).is_file() for parent in self.root.parents):
+            raise ValueError("Use the existing project root instead of a nested project")
+        if new:
+            if root.is_symlink() or self.root.exists():
+                raise ValueError("New project requires an unused directory name. No existing project was opened")
+            self.root.mkdir()
+        if not self.root.is_dir():
+            raise ValueError("--project must be a directory")
         self.store = self.root / ".wishboard"
         if self.store.resolve() != self.store or self.path.is_symlink():
             raise ValueError("State and revisions must stay in the project directory")
@@ -116,6 +117,11 @@ class Project:
                     self.file(f".wishboard/r{revision:04d}/{STATE}")) != self.state:
                 raise ValueError("Project state differs from the archived revision")
         self.current = self.state["current"]
+        self.staging = None
+        # Recover user locks from a pre-upgrade candidate before allowing another revision.
+        if "candidate" in self.current and "specified" not in self.state:
+            for ref, fields in self.read("candidate").get("specified", {}).items():
+                self.state.setdefault("specified", {}).setdefault(ref, fields)
         self.revision = self.state["revision"] + 1
         self.directory = self.store / f"r{self.revision:04d}"
         if self.directory.exists() or (not self.path.exists() and any(self.store.glob("r[0-9]*"))):
@@ -128,6 +134,10 @@ class Project:
         return path
 
     def verify(self):
+        if "progress_sha256" in self.state:
+            path = self.file(self.state["progress"])
+            if not path.is_file() or checksum(path) != self.state["progress_sha256"]:
+                raise ValueError("Missing or modified progress report. Restore the archived version")
         for entry in self.current.values():
             for name, digest in entry["files"].items():
                 path = self.file(name)
@@ -137,10 +147,32 @@ class Project:
     def read(self, key):
         if key not in self.current:
             raise ValueError(f"No current {key}")
-        return load(self.file(self.current[key]["path"]))
+        entry = self.current[key]
+        path = self.file(entry["path"])
+        if self.staging and entry["revision"] == self.revision and path.parent == self.directory:
+            path = self.staging / path.name
+        return load(path)
+
+    def dependent_tasks(self, affected):
+        tasks = self.read("plan")["tasks"]
+        while True:
+            more = {t["id"] for t in tasks if affected.intersection(t["depends_on"])}
+            if more <= affected:
+                return {"task/" + t for t in affected if t}
+            affected.update(more)
 
     def invalidate(self, step):
-        for key in (*STEPS[STEPS.index(step):], "candidate"):
+        tasks = {k for k in self.current if k.startswith("task/")}
+        if tasks and step not in ("brief", "plan"):
+            plan = self.read("plan")
+            flow = plan["board_flow"] or {}
+            affected = {flow[k] for k in STEPS[STEPS.index(step):] if k in flow}
+            if step == "bom" and "bom" in self.current:
+                affected.add(self.read("bom")["task_id"])
+            if step == "pcb":
+                affected.add(flow.get("fabrication"))
+            tasks &= self.dependent_tasks(affected)
+        for key in (*STEPS[STEPS.index(step):], "candidate", *sorted(tasks)):
             if key in self.current:
                 self.state["stale"].append({"stage": key, **self.current.pop(key)})
 
@@ -154,9 +186,38 @@ class Project:
         state["revision"] = self.revision
         state["next"] = next((key for key in STEPS if key not in self.current), "review")
         if "proposal" in self.current:
-            state["next"] = "confirm"
+            state["next"] = "clarify" if state["impact"].get("questions") else "confirm"
+        elif "plan_proposal" in self.current:
+            state["next"] = "approve"
         elif "candidate" in self.current:
             state["next"] = "review_candidate"
+        elif state["next"] == "brief":
+            state["next"] = "propose"
+        self.staging = folder
+        if "plan" in self.current and state["next"] in STEPS[2:]:
+            flow = self.read("plan")["board_flow"] or {}
+            milestone = flow.get(state["next"], flow.get("pcb_check") if state["next"] == "pcb" else None)
+            if milestone:
+                task = next(t for t in self.read("plan")["tasks"] if t["id"] == milestone)
+                if task["blockers"] or set(task["depends_on"]) - self.completed():
+                    state["next"] = "review_prerequisites"
+            if flow and milestone == flow["pcb_check"]:
+                if self.read("bom")["grade"] == "design":
+                    state["next"] = "schematic_bom"
+                elif flow["pcb_check"] not in self.completed():
+                    state["next"] = "review_prerequisites"
+        if state["next"] == "bom" and self.source_policy()[0]:
+            state["next"] = "review_sources"
+        if state["next"] == "review":
+            plan = self.read("plan")
+            if plan["board_flow"] and self.read("bom")["grade"] != "production":
+                state["next"] = "production_bom"
+            elif {row["id"] for row in plan["tasks"]} - self.completed():
+                state["next"] = "review_remaining_tasks"
+        state["progress"] = (self.directory / "progress.md").relative_to(self.root).as_posix()
+        (folder / "progress.md").write_text(project_review.progress(self), encoding="utf-8")
+        state["progress_sha256"] = checksum(folder / "progress.md")
+        self.staging = None
         # Publish complete revisions only. Concurrent writers cannot reuse a revision directory.
         dump(folder / STATE, state)
         with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as temp:
@@ -172,51 +233,193 @@ class Project:
         finally:
             staging.unlink(missing_ok=True)
 
-    def propose(self, folder, brief):
-        review = check_brief(brief)
-        if not review["ok"]:
+    def completed(self):
+        if "plan" not in self.current:
+            return set()
+        flow = self.read("plan")["board_flow"] or {}
+        done = {k.split("/", 1)[1] for k in self.current if k.startswith("task/")}
+        for stage in ("bom", "pinout", "schematic", "pcb"):
+            if stage in self.current:
+                if stage == "bom":
+                    done.add(self.read(stage)["task_id"])
+                elif stage in flow:
+                    done.add(flow[stage])
+        return done
+
+    def ready(self, task):
+        plan = self.read("plan")
+        tasks = {row["id"]: row for row in plan["tasks"]}
+        if task not in tasks:
+            raise ValueError(f"Unknown task {task}")
+        missing = sorted(set(tasks[task]["depends_on"]) - self.completed())
+        if missing or tasks[task]["blockers"]:
+            raise ValueError(f"{task} blocked by {missing + tasks[task]['blockers']}")
+
+    def decision_result(self, stage):
+        entry = self.current[stage]
+        return {"ok": True, "stage": stage, "recorded": True, "decision": entry["decision"],
+                stage + "_sha256": entry["sha256"], "revision": self.state["revision"],
+                "next": self.state["next"], "progress": self.state["progress"],
+                "blockers": project_review.blockers(self)}
+
+    def archive_review(self, folder, kind, data, review, analysis=None):
+        dump(folder / (kind + ".json"), data)
+        md = folder / (kind + ".md")
+        md.write_text(project_review.render(data, analysis), encoding="utf-8")
+        entry = self.entry(folder, kind + ".json", fingerprint(data))
+        entry["review"] = (self.directory / md.name).relative_to(self.root).as_posix()
+        review["review"] = entry["review"]
+        return entry
+
+    def propose(self, folder, brief, release):
+        review = check_brief(brief, managed=True)
+        if review["issues"]:
             return review
+        if "specified" not in brief:
+            raise ValueError("Review designated parts and supply specified or {} in the brief")
         if any("hardware" not in item for item in brief["requirements"]):
             raise ValueError("Review legacy requirements and add hardware rules or [] to each item")
-        analysis = {}
-        if "brief" in self.current:
-            previous = self.read("brief")
-            if previous == brief:
-                raise ValueError("Brief is unchanged. Use cancel to discard a proposal")
-            analysis = impact(previous, brief, self.read("plan") if "plan" in self.current else {},
-                              self.read("bom") if "bom" in self.current else {})
-        dump(folder / "brief.json", brief)
-        self.current["proposal"] = self.entry(folder, "brief.json", review["brief_sha256"])
-        self.state["impact"] = analysis
-        return {**review, "impact": analysis}
-
-    def confirm(self, digest, release):
-        if "proposal" not in self.current or self.current["proposal"]["sha256"] != digest:
-            raise ValueError("Confirm the exact reviewed proposal digest")
         locks = self.state.get("specified", {})
         if set(release) - locks.keys():
             raise ValueError("Only existing specified references can be released")
-        for ref in set(release):
-            del locks[ref]
-        self.invalidate("brief")
-        self.current["brief"] = self.current.pop("proposal")
-        self.state["pending"] = []
-        self.state.pop("impact", None)
-        return {"ok": True}
+        if release and "brief" in self.current and self.read("brief") == brief:
+            raise ValueError("Describe the specified part change in the revised brief")
+        retained = {ref: part for ref, part in locks.items() if ref not in release}
+        for ref, fields in brief.get("specified", {}).items():
+            old = retained.get(ref, {})
+            if any(old[k] != fields[k] for k in old.keys() & fields.keys()):
+                raise ValueError(f"{ref}: explicitly propose --release before changing a specified part")
+            retained[ref] = {**old, **fields}
+        analysis = {}
+        if "brief" in self.current:
+            previous = self.read("brief")
+            if previous == brief and not release and "decision" in self.current["brief"]:
+                raise ValueError("Brief is unchanged. Use cancel to discard a proposal")
+            analysis = impact(previous, brief, self.read("plan") if "plan" in self.current else {},
+                              self.read("bom") if "bom" in self.current else {})
+        if "proposal" in self.current:
+            prior = self.read("proposal")
+            analysis["draft_changes"] = changed_fields(prior, brief)
+            analysis["previous_questions"] = prior["open_questions"]
+        if "sources" in self.current:
+            analysis["source_issues"] = self.read("sources")["issues"]
+        analysis.update(questions=brief["open_questions"], release=sorted(set(release)), resulting_locks=retained)
+        entry = self.archive_review(folder, "brief", brief, review, analysis)
+        self.current["proposal"] = entry
+        self.state["impact"] = analysis
+        return {**review, "impact": analysis, "draft": not review["ok"]}
 
-    def approve(self, folder, plan, digest):
+    def plan(self, folder, plan):
         review = check_plan(self.read("brief"), plan)
         if not review["ok"]:
             return review
-        if review["plan_sha256"] != digest:
-            raise ValueError("Approval digest differs from the supplied plan")
-        if self.current.get("plan", {}).get("sha256") == digest:
+        for check in plan.get("prototype_checks", []):
+            if (check["source_sha256"] != self.current.get("sources", {}).get("sha256")
+                    or check["issue"] not in self.read("sources")["issues"]):
+                raise ValueError("Prototype check must reference the current source digest and exact issue")
+            if check["task_id"] in (plan["board_flow"] or {}).values():
+                raise ValueError("Use a separate prototype verification task")
+        if self.current.get("plan", {}).get("sha256") == review["plan_sha256"]:
             raise ValueError("This plan is already current")
-        self.invalidate("plan")
-        dump(folder / "plan.json", plan)
-        self.current["plan"] = self.entry(folder, "plan.json", digest)
-        self.state["pending"] = []
+        self.current["plan_proposal"] = self.archive_review(folder, "plan", plan, review)
         return review
+
+    def accept(self, args):
+        brief = args.action == "confirm"
+        key, stage, title = (("proposal", "brief", "确认需求书") if brief else
+                             ("plan_proposal", "plan", "批准任务列表"))
+        entry = self.current.get(key, {})
+        if entry.get("sha256") != args.digest or "review" not in entry:
+            raise ValueError(f"Review a current {stage} proposal first and use its exact digest")
+        data = self.read(key)
+        if brief and not check_brief(data, managed=True)["ok"]:
+            raise ValueError("Resolve open questions before confirming")
+        content = self.file(entry["review"]).read_text(encoding="utf-8")
+        receipt = project_review.decision(title, content, args.dialog, data=data,
+                                          project=f"{self.root.name} · r{entry['revision']:04d}",
+                                          impact=self.state.get("impact") if brief else None)
+        self.verify()
+        entry["decision"] = {**receipt, "review_sha256": entry["files"][entry["review"]],
+                             "revision": self.revision}
+        self.invalidate(stage)
+        self.current[stage] = self.current.pop(key)
+        if brief:
+            self.state["specified"] = self.state.pop("impact")["resulting_locks"]
+        self.state["pending"] = [item for item in self.state["pending"]
+                                 if item not in self.state.get("source_issues", [])]
+        return {"ok": True, stage + "_sha256": args.digest}
+
+    def source_policy(self):
+        if "sources" not in self.current:
+            return [], []
+        issues = list(dict.fromkeys(self.read("sources")["issues"]))
+        plan = self.read("plan") if "plan" in self.current else {}
+        checks = [row for row in plan.get("prototype_checks", [])
+                  if row["source_sha256"] == self.current["sources"]["sha256"] and row["issue"] in issues]
+        deferred = {row["issue"] for row in checks}
+        return [gap for gap in issues if gap not in deferred], checks
+
+    def grade(self, folder, args, result):
+        grade = args.grade or ("core" if args.candidate else "design")
+        if args.candidate and grade != "core":
+            raise ValueError("Candidate versions use the core grade")
+        if grade == "core" and not args.candidate:
+            raise ValueError("Core parts are candidates only")
+        refs = positions(result)
+        result["placement_sha256"] = fingerprint(refs)
+        result["grade"] = grade
+        result["coverage"] = {
+            "placements": len(refs), "priced_lines": result["priced_lines"],
+            "lines": result["line_count"], "missing_eda_footprint": sorted(
+                ref for ref, part in refs.items() if not part["footprint_uuid"]),
+            "checked_against_netlist": False, "pcb_registered": "pcb" in self.current,
+            "pending_count": len(args.pending),
+        }
+        if args.coverage:
+            checks = load(args.coverage)
+            check_fields(checks, {"power", "peripherals", "protection", "connectors", "assembly"}, "coverage")
+            for group, row in checks.items():
+                check_fields(row, {"refs", "evidence", "missing"}, group)
+                bom.text_field(row["evidence"], group)
+                unknown = bom.strings(row["refs"], group) - refs.keys()
+                if unknown:
+                    raise ValueError(f"{group}: unknown designators {sorted(unknown)}")
+                missing = bom.strings(row["missing"], group)
+                if missing and not args.candidate:
+                    raise ValueError(f"{group}: missing parts {sorted(missing)}")
+                for gap in sorted(missing):
+                    reason = f"{group}: {gap}"
+                    if reason not in args.pending:
+                        args.pending.append(reason)
+            dump(folder / "coverage.json", checks)
+            result["coverage"].update(groups=checks, pending_count=len(args.pending))
+        elif not args.candidate and (self.read("plan")["board_flow"] or grade in ("schematic", "production")):
+            raise ValueError("Supply --coverage to review peripherals, protection, power, connectors and assembly")
+        if grade in ("schematic", "production"):
+            if "schematic" not in self.current or not args.netlist or not args.connections:
+                raise ValueError("Register schematic and supply --connections and --netlist")
+            if "bom" not in self.current or positions(self.read("bom")) != refs:
+                raise ValueError("Changed placements require a design BOM and new downstream checks")
+            if grade == "production" and "pcb" not in self.current:
+                raise ValueError("Production BOM requires a reviewed PCB")
+            requirements, netlist = load(args.connections), load(args.netlist)
+            expected = netlist_check.parse_requirements(requirements)
+            actual = netlist_check.parse_netlist(netlist)
+            report = netlist_check.compare(*expected, *actual)
+            if not expected[2] or not report["ok"] or actual[0] != set(refs):
+                raise ValueError(f"Check endpoint coverage and BOM/netlist differences: "
+                                 f"{sorted(actual[0] ^ set(refs))}, {report['differences']}")
+            for pin in self.read("pinout")["assignments"]:
+                if actual[1].get((pin["ref"], pin["pad"])) != pin["net"]:
+                    raise ValueError(f"Netlist differs from assigned pin {pin['ref']}.{pin['pad']}")
+            dump(folder / "connections.json", requirements)
+            dump(folder / "netlist.enet", netlist)
+            result["coverage"]["checked_against_netlist"] = True
+            result["coverage"]["schematic_revision"] = self.current["schematic"]["revision"]
+            if grade == "production":
+                result["coverage"]["pcb_revision"] = self.current["pcb"]["revision"]
+        elif args.netlist or args.connections:
+            raise ValueError("Use --grade schematic or production for a netlist review")
 
     def generate(self, folder, args):
         brief, plan = self.read("brief"), self.read("plan")
@@ -238,7 +441,20 @@ class Project:
         result = bom.build(brief, plan, selection, catalog, provided)
         if result["ok"]:
             problems = []
-            locks = {}
+            self.ready(selection["task_id"])
+            if set(selection["completed"]) - self.completed():
+                raise ValueError("Completed task IDs require registered evidence")
+            if "sources" in self.current:
+                gaps, checks = self.source_policy()
+                if gaps and not args.candidate:
+                    raise ValueError(f"Source issues block design BOM: {gaps}")
+                if checks and args.grade == "production":
+                    raise ValueError("Prototype exceptions cannot authorize a production BOM")
+                if checks:
+                    result["prototype_checks"] = checks
+                    result["warnings"].append("仅限样机。资料差异未解决，禁止发布生产 BOM。")
+                args.pending = list(dict.fromkeys(args.pending + gaps))
+            locks = {ref: dict(fields) for ref, fields in brief.get("specified", {}).items()}
             for source in (selection["specified"], provided or {}):
                 for ref, fields in source.items():
                     locks.setdefault(ref, {}).update(fields)
@@ -270,17 +486,28 @@ class Project:
         if previous is None:
             previous = next((e for e in reversed(self.state["stale"]) if e["stage"] == "bom"), None)
         if result["ok"]:
+            self.grade(folder, args, result)
+            self.state["specified"] = result["specified"]
             if previous:
                 old = load(self.file(previous["path"]))
                 if fingerprint(old) != previous["sha256"]:
                     raise ValueError("Previous BOM has been modified")
                 result["comparison"] = compare(old, result)
+                if not args.candidate and "bom" in self.current:
+                    flow = plan["board_flow"] or {}
+                    if old.get("grade") == "production" and result["grade"] != "production":
+                        self.invalidate("pcb")
+                    if old.get("grade") in ("schematic", "production") and result["grade"] == "design":
+                        self.invalidate("schematic")
+                    if flow and old.get("grade") == "production" and result["grade"] == "production":
+                        affected = self.dependent_tasks({flow["fabrication"]})
+                        for key in sorted(affected & self.current.keys()):
+                            self.state["stale"].append({"stage": key, **self.current.pop(key)})
             bom.write_csv(folder / "bom.csv", result)
         dump(folder / "bom.json", result)
         if "candidate" in self.current:
             self.state["stale"].append({"stage": "candidate", **self.current.pop("candidate")})
         if not args.candidate:
-            self.state["specified"] = result["specified"]
             if result.get("comparison", {}).get("changes") or "bom" not in self.current:
                 self.invalidate("bom")
             else:
@@ -290,18 +517,101 @@ class Project:
         self.current[stage] = self.entry(folder, "bom.json", fingerprint(result))
         return result
 
-    def record(self, step, path):
-        previous = STEPS[STEPS.index(step) - 1]
-        if previous not in self.current or "candidate" in self.current:
-            raise ValueError(f"Resolve candidates and complete {previous} before registering {step}")
-        path = self.file(path)
-        if path == self.path or path.is_relative_to(self.store) or not path.is_file():
-            raise ValueError("Register an existing project artifact outside the state directory")
+    def index_sources(self, folder, path, resolution):
+        data = load(path)
+        if not isinstance(data, list) or not data:
+            raise ValueError("Provide a nonempty source index")
+        facts, issues, files = {}, [], {}
+        for row in data:
+            check_fields(row, {"file", "version", "part", "page", "field", "value"}, "source", {"kind"})
+            if row.get("kind", "spec") not in ("spec", "reference", "measurement"):
+                raise ValueError("kind must be spec, reference or measurement")
+            for key in ("file", "version", "part", "page", "field"):
+                bom.text_field(row[key], key)
+            if not row["file"].startswith(("https://", "http://")):
+                name = self.artifact(row["file"])
+                if name != row["file"]:
+                    raise ValueError("Use project-relative POSIX paths in the index")
+                files[name] = checksum(self.file(name))
+            label = row["part"] + " / " + row["field"]
+            if row["value"] is None:
+                issues.append(f"{label} 未定位 · {row['file']} {row['page']}")
+            else:
+                value = bom.text_field(row["value"], "value")
+                facts.setdefault(label, set()).add(value)
+        issues += [f"{label} 资料冲突 {sorted(values)}" for label, values in facts.items() if len(values) > 1]
+        index = {"records": data, "issues": issues, "files": files}
+        if "sources" in self.current:
+            old = self.read("sources")
+            if old["records"] == data and old["files"] == files:
+                raise ValueError("Source index is unchanged")
+            if set(old["issues"]) - set(issues):
+                if not resolution or not resolution.strip():
+                    raise ValueError("Explain resolved or withdrawn source issues with --resolved")
+                index["resolution"] = resolution
+            self.state["stale"].append({"stage": "sources", **self.current.pop("sources")})
+        if "bom" in self.current or "candidate" in self.current:
+            self.invalidate("bom")
+            self.state["pending"] = [v for v in self.state["pending"]
+                                     if v not in self.state.get("source_issues", [])]
+        self.state["source_issues"] = issues
+        dump(folder / "sources.json", index)
+        entry = self.entry(folder, "sources.json", fingerprint(index))
+        entry["files"].update(files)
+        self.current["sources"] = entry
+        return {"ok": True, "source_sha256": entry["sha256"], **index}
+
+    def artifact(self, name):
+        path = self.file(name)
+        if path == self.path or path.is_relative_to(self.store) or not path.is_file() or not path.stat().st_size:
+            raise ValueError("Register a nonempty project file outside the revision store")
         if path.suffix.lower().startswith(".kicad"):
             raise ValueError("KiCad artifacts cannot count as EasyEDA Pro deliverables")
-        relative = path.relative_to(self.root).as_posix()
+        return path.relative_to(self.root).as_posix()
+
+    def record(self, folder, step, name, task=None):
+        if "candidate" in self.current:
+            raise ValueError("Resolve the candidate before registering downstream work")
+        flow = self.read("plan")["board_flow"] or {}
+        if task:
+            if task == flow.get("fabrication") and ("pcb" not in self.current or
+                                                    self.read("bom")["grade"] != "production"):
+                raise ValueError("Register the reviewed PCB and production BOM before fabrication")
+            if task == flow.get("schematic_check") and self.read("bom")["grade"] not in ("schematic", "production"):
+                raise ValueError("Verify the schematic BOM against the netlist before recording schematic checks")
+            if task in self.completed() or task in {flow.get(k) for k in ("bom", "pinout", "schematic")}:
+                raise ValueError("Use the dedicated command for a milestone or already completed task")
+            self.ready(task)
+            step = "task/" + task
+        else:
+            previous = STEPS[STEPS.index(step) - 1]
+            if previous not in self.current:
+                raise ValueError(f"Complete {previous} before registering {step}")
+            if step in flow:
+                self.ready(flow[step])
+            if step == "pcb" and flow and flow["pcb_check"] not in self.completed():
+                raise ValueError("Record PCB checks first")
+        relative = self.artifact(name)
+        if task and any(relative in e["files"] for e in self.current.values()):
+            raise ValueError("Use separate evidence for each completed task")
+        path = self.file(relative)
+        if not task and self.read("bom").get("grade") in ("schematic", "production"):
+            if step != "pcb" or self.read("bom")["grade"] == "production":
+                raise ValueError("Reissue the design BOM before changing checks used by a higher grade")
+        if step == "pinout":
+            data = load(path)
+            report = check_pinout(self.read("bom"), data)
+            if not report["ok"]:
+                return report
+            self.invalidate(step)
+            self.current[step] = self.archive_review(folder, step, data, report)
+            return report
+        if not task:
+            if path.suffix.lower() not in {".eprj", ".eprj2", ".eprj3",
+                                           ".esch2" if step == "schematic" else ".epcb2"}:
+                raise ValueError("Use a saved EasyEDA Pro project or matching document file")
+            self.invalidate(step)
         digest = checksum(path)
-        self.invalidate(step)
         self.current[step] = {"revision": self.revision, "path": relative,
                               "sha256": digest, "files": {relative: digest}}
         return {"ok": True}
@@ -309,56 +619,95 @@ class Project:
     def execute(self, args):
         self.verify()
         action = args.action
-        if action == "status":
-            return {"ok": True, **self.state}
-        if "proposal" in self.current and action not in ("propose", "confirm", "cancel"):
-            raise ValueError("Pending requirements change. Confirm or cancel it before continuing")
+        legacy = any(k in self.current and "decision" not in self.current[k] for k in ("brief", "plan"))
+        if action in ("init", "status", "report"):
+            if legacy and "proposal" not in self.current:
+                self.state["next"] = "review_legacy"
+            report = project_review.progress(self)
+            return {"ok": True, **self.state, "report": report, "legacy_review_required": legacy,
+                    "blockers": project_review.blockers(self),
+                    "completed": [] if legacy else sorted(self.completed())}
+        if legacy and action not in ("propose", "confirm", "cancel"):
+            raise ValueError("Legacy approvals require a fresh proposal and human review")
+        for key, allowed in (("proposal", ("propose", "confirm", "cancel")),
+                             ("plan_proposal", ("plan", "approve", "cancel"))):
+            if key in self.current and action not in allowed:
+                raise ValueError(f"Pending {key}. Review or cancel it before continuing")
+        if action in ("confirm", "approve") and not {"proposal", "plan_proposal"} & self.current.keys():
+            stage = "brief" if action == "confirm" else "plan"
+            entry = self.current.get(stage, {})
+            if entry.get("sha256") == args.digest and "decision" in entry:
+                return {**self.decision_result(stage), "already_recorded": True}
         self.store.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=self.store) as temp:
             folder = Path(temp)
             if action == "propose":
-                result = self.propose(folder, load(args.brief))
-            elif action == "confirm":
-                result = self.confirm(args.digest, args.release)
+                result = self.propose(folder, load(args.brief), args.release)
+            elif action in ("confirm", "approve"):
+                result = self.accept(args)
             elif action == "cancel":
-                if "proposal" in self.current:
-                    self.current.pop("proposal")
-                    self.state.pop("impact", None)
-                elif "candidate" in self.current:
-                    self.current.pop("candidate")
-                    self.state["pending"] = []
-                else:
+                key = next((k for k in ("proposal", "plan_proposal", "candidate") if k in self.current), None)
+                if not key:
                     raise ValueError("No pending proposal or candidate")
+                self.current.pop(key)
+                if key == "proposal":
+                    self.state.pop("impact", None)
+                if key == "candidate":
+                    self.state["pending"] = []
                 result = {"ok": True}
-            elif action == "approve":
-                result = self.approve(folder, load(args.plan), args.digest)
+            elif action == "plan":
+                result = self.plan(folder, load(args.plan))
+            elif action == "sources":
+                result = self.index_sources(folder, args.index, args.resolved)
             elif action == "record":
-                result = self.record(args.stage, args.path)
+                result = self.record(folder, args.stage, args.path)
+            elif action == "complete":
+                result = self.record(folder, None, args.path, args.task)
             else:
                 result = self.generate(folder, args)
-            if result["ok"] or result.get("stage") == "candidate":
+            if result["ok"] or result.get("draft") or result.get("stage") == "candidate":
                 self.save(folder)
+                if action in ("confirm", "approve"):
+                    # Return a receipt only after verifying the published revision on disk.
+                    saved = Project(self.root)
+                    saved.verify()
+                    if saved.state != self.state:
+                        raise ValueError("Project changed during review. Run status before proceeding")
+                    return saved.decision_result("brief" if action == "confirm" else "plan")
                 result.update(revision=self.revision, next=self.state["next"])
             return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog="Exit 0: success, 1: validation issues, 2: input/state error.")
-    parser.add_argument("--project", required=True, type=Path, help="Existing project folder outside the Skill repository")
+    parser.add_argument("--project", required=True, type=Path, help="Project folder outside the Skill repository")
     commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("init", help="Create a fresh directory without opening or copying previous projects")
     commands.add_parser("status", help="Verify current files and show revisions, stale artifacts and next step")
     commands.add_parser("cancel", help="Discard the pending proposal or candidate without deleting its archive")
     propose = commands.add_parser("propose", help="Validate a brief and preview affected work")
     propose.add_argument("brief", type=Path)
-    confirm = commands.add_parser("confirm", help="Record explicit user confirmation of the proposed brief")
-    confirm.add_argument("digest", help="Reviewed brief_sha256")
-    confirm.add_argument("--release", action="append", default=[], metavar="REF",
-                         help="Release a specified part only if explicitly changed in this revision")
-    approve = commands.add_parser("approve", help="Record explicit plan approval")
-    approve.add_argument("plan", type=Path)
-    approve.add_argument("digest", help="Approved plan_sha256")
+    propose.add_argument("--release", action="append", default=[], metavar="REF",
+                         help="Show a specified part release in the brief for explicit review")
+    plan = commands.add_parser("plan", help="Validate and render the plan for review")
+    plan.add_argument("plan", type=Path)
+    for command, stage in (("confirm", "brief"), ("approve", "plan")):
+        accept = commands.add_parser(command, help=f"Human review of the archived {stage}")
+        accept.add_argument("digest", help=f"Reviewed {stage}_sha256")
+        accept.add_argument("--dialog", action="store_true", help="Display a local review window instead of terminal")
+    commands.add_parser("report", help="Print Markdown progress from verified project state")
+    sources = commands.add_parser("sources", help="Index versioned documents and flag missing/conflicting data")
+    sources.add_argument("index", type=Path)
+    sources.add_argument("--resolved", help="Evidence resolving previously missing or conflicting source fields")
+    complete = commands.add_parser("complete", help="Register evidence of a non-automated task")
+    complete.add_argument("task")
+    complete.add_argument("path", type=Path)
     generate = commands.add_parser("bom", help="Build and archive a BOM from the current approved plan")
     generate.add_argument("selection", type=Path)
+    generate.add_argument("--grade", choices=("core", "design", "schematic", "production"))
+    generate.add_argument("--coverage", type=Path, help="Project coverage checklist for a board BOM")
+    generate.add_argument("--connections", type=Path, help="Reviewed connection requirements JSON")
+    generate.add_argument("--netlist", type=Path, help="EasyEDA Pro .enet export")
     generate.add_argument("--catalog", type=Path, help="Original exact-query JSON")
     generate.add_argument("--provided", type=Path, help="User-specified CSV")
     generate.add_argument("--candidate", action="store_true", help="Separate proposal, never replaces active BOM")
@@ -369,11 +718,14 @@ def main():
     record.add_argument("path", type=Path, help="Path relative to project root")
     args = parser.parse_args()
     try:
-        result = Project(args.project).execute(args)
+        result = Project(args.project, new=args.action == "init").execute(args)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, csv.Error, RecursionError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 2
-    print(json.dumps(result))
+    if args.action == "report":
+        sys.stdout.buffer.write(result["report"].encode("utf-8"))
+    else:
+        print(json.dumps(result))
     return 0 if result["ok"] else 1
 
 
