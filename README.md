@@ -1,5 +1,5 @@
 # WishBoard
-面向 Codex 的嘉立创 EDA 专业版硬件设计 Skill，支持自然语言需求澄清、任务规划与批准、资料索引、器件选型与分级 BOM、引脚分配校验、进度报告、工程探测和原理图网表语义校验。
+面向 Codex 的嘉立创 EDA 专业版硬件设计 Skill，支持自然语言需求澄清、任务规划与批准、资料索引、器件选型与分级 BOM、引脚分配校验、进度报告、工程探测、原理图工程初始化和网表语义校验。
 
 #嘉立创EDA AI生态热身赛
 
@@ -92,7 +92,7 @@ python skills/eda-hardware-design/scripts/design_state.py --project "<设计目�
 
 已记录需求确认、任务批准和前置任务证据后运行。收到图纸先用 `sources` 登记版本、页码和冲突。整板设计 BOM 还需核对供电、外围、保护、连接器和装配。核心候选、初版设计、原理图、生产四个等级的输入见[校验指南](skills/eda-hardware-design/references/verification.md)。加 `--candidate` 可独立比较候选，`--provided` 可选，用于按位号锁定指定料。校验通过后自动归档 JSON 和 CSV。保留带指纹的原始查库快照，在选型文件单列补充来源。缺价只报已报价小计和覆盖情况，库存不足会告警。价格和库存需另附带日期与来源的资料。结果用于设计复核，不下单、不修改工程。独立 `bom.py` 用于预检和旧版回放。
 
-Windows、Python 3.11.15、Codex CLI `0.179.0` 已验证新版 Skill 发现、启用和描述解析。43 项回归测试通过。已在 Windows 上用示例数据检查 Tk 审阅窗口显示。登录后的 Codex 弹窗续接与真实整板流程未实机验证。嘉立创 EDA V4.1.128 已实测精确查库和快照指纹。脚本只能核对录入的规则与属性，仍需人工核对资料、兼容性和实际设计。
+Windows、Python 3.11.15、Codex CLI `0.179.0` 已验证新版 Skill 发现、启用和描述解析。51 项测试通过，含 1 项显式启用的 EDA 实机测试。已在 Windows 上用示例数据检查 Tk 审阅窗口显示。登录后的 Codex 弹窗续接与真实整板流程未实机验证。嘉立创 EDA V4.1.128 已实测精确查库和快照指纹。脚本只能核对录入的规则与属性，仍需人工核对资料、兼容性和实际设计。
 
 已有局部验证记录。在 Windows、Python 3.11、嘉立创 EDA 专业版 V4.1.128 上核对了关键词搜索和两个 C 编号的精确查询，并用真实查询结果与模拟定制件检查了数量合并、JSON 和 CSV 导出。
 
@@ -106,6 +106,18 @@ python skills/eda-hardware-design/scripts/design_state.py --project "<设计目�
 ```
 
 每次有效状态更新都会归档 `progress.md`。同一资料问题合并列出候选和资料索引两个来源。未解决的差异默认阻塞设计 BOM。仅在明确选择试制方案后，可在任务计划中按问题和资料版本提交 `prototype_checks`，列出风险与验证条件。经单独批准的试制例外只适用于样机设计，仍会阻止生产 BOM。资料变更后需重新核对。用 `report` 查看当前阶段、已登记证据、阻塞和失效文件。只有候选 BOM 时不能登记正式引脚表。
+
+## 新建原理图工程
+
+整板计划已批准、设计 BOM 和引脚表生效且 `status` 显示 `next=schematic` 后，可从仓库根目录运行以下命令。`--project` 指向仓库外的 WishBoard 项目目录。
+
+```shell
+python skills/eda-hardware-design/scripts/schematic.py --project "<项目目录>" --name "采集板" --page "电源" --page "主控"
+```
+
+依赖 Python 3.10+ 和支持 `mode query`、`format validate` 的嘉立创 EDA 专业版桌面客户端。使用 PATH 或 `--eda` 指定程序。已在 Windows V4.1.128 半离线模式实测双页新建、关闭后重开和图页格式校验。初始化方式依赖该版本实测行为，其他版本、全离线及国际版未实机验证。
+
+每个引脚表版本只新建一个 `eda-rNNNN` 目录，保留同名目录和已有工程。成功仅表示空白图页已保存，仍需完成器件放置、接线与复核。详见[初始化与失败恢复](skills/eda-hardware-design/references/schematic.md)。
 
 ## EDA 探测
 

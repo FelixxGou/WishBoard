@@ -170,13 +170,15 @@ def invoke_headless(executable, code, parameters, timeout, project_path=None):
             raise ProbeError(message) from exc
 
 
+def project_uuid(project):
+    # A folder-format project is identified by its directory.
+    location = project.parent if project.suffix.lower() == ".eprj3" else project
+    return hashlib.sha256(str(location).encode("utf-8")).hexdigest()
+
+
 def probe(executable, project, timeout):
     project_path = project.as_posix() if project is not None else None
-    local_uuid = None
-    if project is not None:
-        # A folder-format project is identified by its directory.
-        location = project.parent if project.suffix.lower() == ".eprj3" else project
-        local_uuid = hashlib.sha256(str(location).encode("utf-8")).hexdigest()
+    local_uuid = project_uuid(project) if project is not None else None
     parameters = {"path": project_path, "localUuid": local_uuid, "readyTimeout": timeout * 1000}
     result = invoke_headless(executable, PROBE_CODE, parameters, timeout, project_path)
     if not isinstance(result, dict) or not isinstance(result.get("version"), str):

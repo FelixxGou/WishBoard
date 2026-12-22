@@ -569,6 +569,33 @@ class Project:
             raise ValueError("KiCad artifacts cannot count as EasyEDA Pro deliverables")
         return path.relative_to(self.root).as_posix()
 
+    def initialized_pages(self, relative):
+        """Bind the initialized schematic to its pinout and track the actual page files."""
+        directory = Path(relative).parts[0]
+        if not (directory.casefold().startswith("eda-r") and len(directory) >= 9 and directory[5:].isdigit()):
+            return {}
+        revision = self.current["pinout"]["revision"]
+        if directory != f"eda-r{revision:04d}":
+            raise ValueError("Initialized project belongs to a different pinout revision")
+        receipt = self.file(f"{directory}/wishboard-init.json")
+        if not receipt.is_file():
+            raise ValueError("Missing initialization receipt. Inspect the retained project first")
+        data = load(receipt)
+        if (data.get("status") != "pages_initialized" or data.get("pinout_revision") != revision
+                or data.get("path") != relative or not data.get("blank_files")):
+            raise ValueError("Register the initialized .eprj3 file for this pinout, not a single page")
+        folder = self.root / directory
+        pages = {file.relative_to(folder).as_posix() for file in folder.rglob("*.esch2")}
+        if pages != set(data["blank_files"]):
+            raise ValueError("Schematic pages changed. Review missing, renamed or extra pages")
+        files = {receipt.relative_to(self.root).as_posix(): checksum(receipt)}
+        for name, blank in data["blank_files"].items():
+            key = self.artifact(folder / name)
+            files[key] = checksum(self.file(key))
+            if files[key] == blank:
+                raise ValueError(f"Unchanged blank schematic page: {name}")
+        return files
+
     def record(self, folder, step, name, task=None):
         if "candidate" in self.current:
             raise ValueError("Resolve the candidate before registering downstream work")
@@ -606,6 +633,7 @@ class Project:
             self.invalidate(step)
             self.current[step] = self.archive_review(folder, step, data, report)
             return report
+        pages = self.initialized_pages(relative) if step == "schematic" else {}
         if not task:
             if path.suffix.lower() not in {".eprj", ".eprj2", ".eprj3",
                                            ".esch2" if step == "schematic" else ".epcb2"}:
@@ -613,7 +641,7 @@ class Project:
             self.invalidate(step)
         digest = checksum(path)
         self.current[step] = {"revision": self.revision, "path": relative,
-                              "sha256": digest, "files": {relative: digest}}
+                              "sha256": digest, "files": {relative: digest, **pages}}
         return {"ok": True}
 
     def execute(self, args):

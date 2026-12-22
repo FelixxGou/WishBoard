@@ -36,6 +36,8 @@
 /build/
 /dist/
 design-state.json
+wishboard-init.json
+eda-r[0-9]*/
 .wishboard/
 
 # Python

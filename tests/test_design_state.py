@@ -3,6 +3,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import bom
 import design_state
 import pinout_check
 import probe
+import schematic
 from requirements_check import fingerprint
 
 
@@ -271,7 +273,124 @@ class RevisionTests(unittest.TestCase):
             self.assertIn(keyword, str(issues))
         self.assertNotIn("pinout", self.cli("status")["current"])
 
-    def test_grade_coverage_and_netlist(self):
+    def init_cli(self, code=0):
+        out = StringIO()
+        args = ["--project", str(self.root), "--name", "双页测试", "--page", "电源", "--page", "MCU"]
+        with redirect_stdout(out), redirect_stderr(out):
+            self.assertEqual(schematic.main(args), code, out.getvalue())
+        return json.loads(out.getvalue())
+
+    def test_init_requires_reviewed_current_board(self):
+        with patch("probe.find_eda") as executable:
+            self.init_cli(code=2)
+            self.board_to_pinout()
+            self.generate("--candidate")
+            self.assertIn("review_candidate", self.init_cli(code=2)["error"])
+            self.cli("cancel")
+            self.write(self.cli("status")["current"]["pinout"]["path"], {})
+            self.assertIn("modified", self.init_cli(code=2)["error"])
+            executable.assert_not_called()
+
+    def test_init_blocks_online_and_never_repeats_failed_write(self):
+        self.board_to_pinout()
+        with patch("probe.find_eda", return_value="eda"), \
+                patch("probe.run_cli", side_effect=[{"mode": "ONLINE"}, {"mode": "HALF_OFFLINE"}]), \
+                patch("probe.invoke_headless", side_effect=probe.ProbeError("timeout")) as write:
+            self.assertNotIn("directory", self.init_cli(code=1))
+            failure = self.init_cli(code=1)
+            self.assertTrue(Path(failure["directory"]).is_dir())
+            self.init_cli(code=2)
+            write.assert_called_once()
+            self.assertEqual(self.cli("status")["next"], "schematic")
+
+    def test_failed_page_validation_leaves_no_receipt(self):
+        self.board_to_pinout()
+
+        def create(exe, code, params, timeout, file):
+            for name in params["names"]:
+                self.write(Path(file).parent / (name + ".esch2"), {"blank": True})
+
+        with patch("probe.find_eda", return_value="eda"), patch("probe.invoke_headless", side_effect=create), \
+                patch("probe.require_schematic"), patch("schematic.verify_pages"), \
+                patch("probe.run_cli", side_effect=[{"mode": "HALF_OFFLINE"}, {"ok": True}, {"ok": False}]):
+            failure = self.init_cli(code=1)
+        folder = Path(failure["directory"])
+        self.assertIn("format validation", failure["error"])
+        self.assertFalse((folder / "wishboard-init.json").exists())
+        self.assertEqual(len(list(folder.glob("*.esch2"))), 2)
+        self.assertIn("Missing initialization", self.cli(
+            "record", "schematic", next(folder.glob("*.eprj3")), code=2)["error"])
+
+    def test_stale_initialized_folder_cannot_be_registered(self):
+        self.board_to_pinout()
+        (self.root / "eda-r0001").mkdir()
+        path = self.write("eda-r0001/test.eprj3", {})
+        failure = self.cli("record", "schematic", path, code=2)
+        self.assertIn("different pinout revision", failure["error"])
+        self.assertEqual(self.cli("status")["next"], "schematic")
+
+    def test_init_and_registration_bind_real_page_files(self):
+        self.board_to_pinout()
+
+        def create(exe, code, params, timeout, file):
+            for name in params["names"]:
+                self.write(Path(file).parent / (name + ".esch2"), {"blank": True})
+            return {"ids": ["a", "b"], "board": "B", "schematic": "S"}
+
+        def read(exe, path, timeout):
+            return {"ok": True, "version": "4.1.128",
+                    "project": {"uuid": probe.project_uuid(path), "name": path.stem},
+                    "pages": [{"type": "schematic_page", "uuid": uuid, "name": name,
+                               "board": "B", "schematic": "S"} for uuid, name in zip("ab", ["电源", "mcu"])]}
+
+        with patch("probe.find_eda", return_value="eda"), patch("probe.invoke_headless", side_effect=create), \
+                patch("probe.require_schematic", side_effect=read), \
+                patch("probe.run_cli", side_effect=[{"mode": "OFFLINE"}, {"ok": True}, {"ok": True}]) as cli:
+            result = self.init_cli()
+            self.assertEqual(cli.call_count, 3)
+            self.init_cli(code=2)
+        path = self.root / result["path"]
+        self.assertFalse(result["schematic_complete"])
+        self.assertEqual(self.cli("status")["next"], "schematic")
+        self.assertIn("blank", self.cli("record", "schematic", path, code=2)["error"])
+        for name in result["blank_files"]:
+            self.write(path.parent / name, {"edited": True})
+        self.cli("record", "schematic", path)
+        self.write(path.parent / name, {"later": True})
+        self.assertIn("modified", self.cli("status", code=2)["error"])
+
+    @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in desktop EDA test")
+    def test_desktop_schematic(self):
+        self.board_to_pinout()
+        result = self.init_cli()
+        self.assertEqual(len(result["blank_files"]), 2)
+        self.assertEqual(self.cli("status")["next"], "schematic")
+        self.init_cli(code=2)
+        self.assertIn("blank", self.cli("record", "schematic", result["path"], code=2)["error"])
+
+    def test_schematic_names(self):
+        for name in ("../outside", "bad\\name", "a.", " ", "CON", "NUL.txt", "A:B"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                schematic.validate_names(name, ["ok"])
+            with self.subTest(page=name), self.assertRaises(ValueError):
+                schematic.validate_names("ok", [name])
+        with self.assertRaises(ValueError):
+            schematic.validate_names("测试", ["MCU", "mcu"])
+
+    def test_schematic_readback_must_match(self):
+        path = self.root / "test.eprj3"
+        created = {"ids": ["a"], "board": "B", "schematic": "S"}
+        page = {"type": "schematic_page", "uuid": "a", "board": "B", "schematic": "S", "name": "VCC"}
+        result = {"pages": [page], "project": {"name": path.stem, "uuid": probe.project_uuid(path)}}
+        schematic.verify_pages(result, path, ["vcc"], created)
+        for pages in ([], [page, page], *([dict(page, **{k: "other"})] for k in page)):
+            with self.subTest(pages=pages), self.assertRaises(probe.ProbeError):
+                schematic.verify_pages(dict(result, pages=pages), path, ["vcc"], created)
+        result["project"]["uuid"] = "other"
+        with self.assertRaises(probe.ProbeError):
+            schematic.verify_pages(result, path, ["vcc"], created)
+
+    def board_to_pinout(self):
         stages = ["bom", "pinout", "schematic", "schematic_check", "rules",
                   "placement", "routing", "pcb_check", "fabrication"]
         flow = dict(zip(stages, (f"TASK-{i}" for i in range(1, 10))))
@@ -295,6 +414,10 @@ class RevisionTests(unittest.TestCase):
         coverage = self.write("groups.json", checks)
         self.assertEqual(self.generate("--coverage", coverage)["grade"], "design")
         self.cli("record", "pinout", self.write("pins.json", self.pins()))
+        return coverage
+
+    def test_grade_coverage_and_netlist(self):
+        coverage = self.board_to_pinout()
         self.cli("record", "schematic", self.write("a.esch2", {"review": "example"}))
         net = {"version": "2.0.0", "components": {
             ref: {"props": {"Designator": ref}, "pinInfoMap": {"1": {"number": "1", "net": "CLK"}}}
