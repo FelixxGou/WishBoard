@@ -71,4 +71,4 @@ python scripts/pinout_check.py --bom "<当前 bom.json>" --pinout "<引脚 JSON>
 python scripts/design_state.py --project "<项目目录>" record pinout "<项目内引脚 JSON>"
 ```
 
-独立脚本只预检。正式登记会重新校验并生成 `pinout.md`。有候选或缺少生效 BOM 时不得登记。原理图和 PCB 阶段使用按版本另存的嘉立创 EDA 工程或对应文档。按批准计划登记原理图后核对[网表](netlist-check.md)，更新原理图 BOM，再登记原理图检查、规则、布局、布线及 PCB 检查等任务证据。登记 PCB 并核对生产 BOM 后才能登记生产文件任务。交付签字由用户另行作出。
+独立脚本只预检。正式登记会重新校验并生成 `pinout.md`。有候选或缺少生效 BOM 时不得登记。原理图和 PCB 阶段使用按版本另存的嘉立创 EDA 工程或对应文档。按批准计划登记原理图后，对自动布线工程运行[原理图 ERC](erc.md)，核对[网表](netlist-check.md)，更新原理图 BOM，再登记原理图检查、规则、布局、布线及 PCB 检查等任务证据。登记 PCB 并核对生产 BOM 后才能登记生产文件任务。交付签字由用户另行作出。

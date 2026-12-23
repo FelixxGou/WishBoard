@@ -144,6 +144,11 @@ class Project:
                 if not path.is_file() or checksum(path) != digest:
                     raise ValueError(f"Missing or modified artifact: {name}. Restore the archived version first")
 
+        if self.wired():
+            entry = self.current["schematic"]
+            if self.initialized_pages(entry["path"]) != entry["files"]:
+                raise ValueError("Wiring evidence differs from the registered schematic")
+
     def read(self, key):
         if key not in self.current:
             raise ValueError(f"No current {key}")
@@ -172,7 +177,10 @@ class Project:
             if step == "pcb":
                 affected.add(flow.get("fabrication"))
             tasks &= self.dependent_tasks(affected)
-        for key in (*STEPS[STEPS.index(step):], "candidate", *sorted(tasks)):
+        stages = STEPS[STEPS.index(step):]
+        if "schematic" in stages:
+            stages += ("erc",)
+        for key in (*stages, "candidate", *sorted(tasks)):
             if key in self.current:
                 self.state["stale"].append({"stage": key, **self.current.pop(key)})
 
@@ -180,6 +188,42 @@ class Project:
         base = self.directory.relative_to(self.root)
         return {"revision": self.revision, "path": (base / primary).as_posix(), "sha256": digest,
                 "files": {(base / f.name).as_posix(): checksum(f) for f in folder.iterdir()}}
+
+    def wired(self):
+        return any(Path(name).name == "wishboard-wiring.json"
+                   for name in self.current.get("schematic", {}).get("files", {}))
+
+    def erc_pending(self):
+        if not self.wired():
+            return None
+        flow = self.read("plan")["board_flow"] or {}
+        if flow.get("schematic_check") in self.completed():
+            return None
+        if "erc" not in self.current:
+            return "erc"
+        report = self.read("erc")
+        if report["status"] == "failed":
+            return "review_erc"
+        if report["status"] == "review_nc" and self.read("bom")["grade"] != "design":
+            return "review_nc"
+        return None
+
+    def check_erc_evidence(self, path):
+        if "erc" not in self.current:
+            raise ValueError("Run erc.py on the registered wiring first")
+        report, schematic = self.read("erc"), self.current["schematic"]
+        if (report["schematic_revision"] != schematic["revision"]
+                or report["schematic_sha256"] != schematic["sha256"]
+                or report["status"] not in ("passed", "review_nc")):
+            raise ValueError("Resolve ERC findings on the current schematic before completing checks")
+        if report["status"] == "review_nc":
+            evidence = load(path)
+            pins = evidence.get("reviewed_nc")
+            if (evidence.get("erc_sha256") != self.current["erc"]["sha256"]
+                    or not isinstance(evidence.get("review"), str) or not evidence["review"].strip()
+                    or not isinstance(pins, list) or len(pins) != len(report["matched_nc"])
+                    or any(pin not in pins for pin in report["matched_nc"])):
+                raise ValueError("Provide the ERC digest, all reviewed_nc pins and human review notes")
 
     def save(self, folder):
         state = self.state
@@ -214,6 +258,8 @@ class Project:
                 state["next"] = "production_bom"
             elif {row["id"] for row in plan["tasks"]} - self.completed():
                 state["next"] = "review_remaining_tasks"
+        if not {"proposal", "plan_proposal", "candidate"} & self.current.keys():
+            state["next"] = self.erc_pending() or state["next"]
         state["progress"] = (self.directory / "progress.md").relative_to(self.root).as_posix()
         (folder / "progress.md").write_text(project_review.progress(self), encoding="utf-8")
         state["progress_sha256"] = checksum(folder / "progress.md")
@@ -403,6 +449,11 @@ class Project:
             if grade == "production" and "pcb" not in self.current:
                 raise ValueError("Production BOM requires a reviewed PCB")
             requirements, netlist = load(args.connections), load(args.netlist)
+            schematic_files = self.current["schematic"]["files"]
+            for name, supplied in (("verified.enet", args.netlist), ("connections.json", args.connections)):
+                for key, digest in schematic_files.items():
+                    if Path(key).name == name and checksum(supplied) != digest:
+                        raise ValueError(f"Use the registered wiring evidence: {name}")
             expected = netlist_check.parse_requirements(requirements)
             actual = netlist_check.parse_netlist(netlist)
             report = netlist_check.compare(*expected, *actual)
@@ -573,12 +624,14 @@ class Project:
         """Bind the initialized schematic to its pinout and track the actual page files."""
         directory = Path(relative).parts[0]
         prefix, _, number = directory.casefold().partition("-r")
-        if prefix not in ("eda", "placed") or not number.isdigit() or len(number) < 4:
+        if prefix not in ("eda", "placed", "wired") or not number.isdigit() or len(number) < 4:
             return {}
         revision = self.current["pinout"]["revision"]
         if directory != f"{prefix}-r{revision:04d}":
             raise ValueError("Initialized project belongs to a different pinout revision")
-        if prefix == "placed":
+        if prefix == "wired":
+            filename, status, field = "wishboard-wiring.json", "wiring_verified", "wired_files"
+        elif prefix == "placed":
             filename, status, field = "wishboard-placement.json", "components_placed", "placed_files"
         else:
             filename, status, field = "wishboard-init.json", "pages_initialized", "blank_files"
@@ -599,9 +652,20 @@ class Project:
         for name, original in data[field].items():
             key = self.artifact(folder / name)
             files[key] = checksum(self.file(key))
-            if files[key] == original:
+            if prefix == "wired":
+                if files[key] != original:
+                    raise ValueError(f"Page changed after netlist verification: {name}")
+            elif files[key] == original:
                 stage = "blank" if prefix == "eda" else "placement-only"
                 raise ValueError(f"Unchanged {stage} schematic page: {name}")
+        if prefix == "wired":
+            if data.get("comparison", {}).get("ok") is not True:
+                raise ValueError("Missing netlist verification")
+            for name in (Path(relative).name, "connections.json", "verified.enet"):
+                key = self.artifact(folder / name)
+                files[key] = checksum(self.file(key))
+                if files[key] != data["checksums"].get(name):
+                    raise ValueError(f"Changed after wiring verification: {name}")
         return files
 
     def record(self, folder, step, name, task=None):
@@ -630,6 +694,8 @@ class Project:
         if task and any(relative in e["files"] for e in self.current.values()):
             raise ValueError("Use separate evidence for each completed task")
         path = self.file(relative)
+        if task and task == flow.get("schematic_check") and self.wired():
+            self.check_erc_evidence(path)
         if not task and self.read("bom").get("grade") in ("schematic", "production"):
             if step != "pcb" or self.read("bom")["grade"] == "production":
                 raise ValueError("Reissue the design BOM before changing checks used by a higher grade")
@@ -659,6 +725,8 @@ class Project:
         if action in ("init", "status", "report"):
             if legacy and "proposal" not in self.current:
                 self.state["next"] = "review_legacy"
+            elif not {"proposal", "plan_proposal", "candidate"} & self.current.keys():
+                self.state["next"] = self.erc_pending() or self.state["next"]
             report = project_review.progress(self)
             return {"ok": True, **self.state, "report": report, "legacy_review_required": legacy,
                     "blockers": project_review.blockers(self),

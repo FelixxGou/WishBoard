@@ -245,7 +245,8 @@ def generate(exe, bom, pinout, pages, rules, timeout):
     rows, report = arrange(positions(bom), pinout, names, shapes, rules)
     layout = {"placement_sha256": bom["placement_sha256"], "components": rows,
               "auto": {"pages": names, "pinout_sha256": fingerprint(pinout),
-                       "components_sha256": fingerprint(rows), "symbols": shapes}}
+                       "components_sha256": fingerprint(rows), "symbols": shapes,
+                       "rules": rules, "rules_sha256": fingerprint(rules)}}
     place.prepare(bom, pinout, layout, pages)
     return layout, report
 

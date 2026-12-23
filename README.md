@@ -1,5 +1,5 @@
 # WishBoard
-面向 Codex 的嘉立创 EDA 专业版硬件设计 Skill，支持自然语言需求澄清、任务规划与批准、资料索引、器件选型与分级 BOM、引脚分配校验、进度报告、工程探测、原理图工程初始化、自动排版、器件放置和网表语义校验。
+面向 Codex 的嘉立创 EDA 专业版硬件设计 Skill，支持自然语言需求澄清、任务规划与批准、资料索引、器件选型与分级 BOM、引脚分配校验、进度报告、工程探测、原理图工程初始化、自动排版、器件放置、原理图布线、ERC 和网表语义校验。
 
 #嘉立创EDA AI生态热身赛
 
@@ -9,7 +9,7 @@
 
 各客户端均从 [skills/eda-hardware-design/SKILL.md](skills/eda-hardware-design/SKILL.md) 所在目录安装 Skill，并保留相对目录结构。
 
-> This skill should be used when the user wants to design a circuit board, turn a hardware idea into testable requirements (硬件需求澄清、设计需求书), plan hardware tasks and dependencies (硬件任务规划、任务列表批准), review hardware project progress or pin assignments (硬件项目进度、引脚分配、引脚冲突), or use 嘉立创EDA、立创EDA or EasyEDA Pro for 原理图、原理图自动排版、器件放置、PCB、布线、网表、DRC、ERC、选型、BOM or project inspection.
+> This skill should be used when the user wants to design a circuit board, turn a hardware idea into testable requirements (硬件需求澄清、设计需求书), plan hardware tasks and dependencies (硬件任务规划、任务列表批准), review hardware project progress or pin assignments (硬件项目进度、引脚分配、引脚冲突), or use 嘉立创EDA、立创EDA or EasyEDA Pro for 原理图、原理图自动排版、器件放置、位号避让、网络标签、原理图布线、自动接线、NC 非连接标记、PCB、布线、网表、DRC、ERC、选型、BOM or project inspection.
 
 ### Codex
 
@@ -92,13 +92,13 @@ python skills/eda-hardware-design/scripts/design_state.py --project "<设计目�
 
 已记录需求确认、任务批准和前置任务证据后运行。收到图纸先用 `sources` 登记版本、页码和冲突。整板设计 BOM 还需核对供电、外围、保护、连接器和装配。核心候选、初版设计、原理图、生产四个等级的输入见[校验指南](skills/eda-hardware-design/references/verification.md)。加 `--candidate` 可独立比较候选，`--provided` 可选，用于按位号锁定指定料。校验通过后自动归档 JSON 和 CSV。保留带指纹的原始查库快照，在选型文件单列补充来源。缺价只报已报价小计和覆盖情况，库存不足会告警。价格和库存需另附带日期与来源的资料。结果用于设计复核，不下单、不修改工程。独立 `bom.py` 用于预检和旧版回放。
 
-Windows、Python 3.11.15、Codex CLI `0.179.0` 已验证新版 Skill 发现、启用和描述解析。65 项测试通过，含 3 项显式启用的 EDA 实机测试。已在 Windows 上用示例数据检查 Tk 审阅窗口显示。登录后的 Codex 弹窗续接与真实整板流程未实机验证。嘉立创 EDA V4.1.128 已实测精确查库和快照指纹。脚本只能核对录入的规则与属性，仍需人工核对资料、兼容性和实际设计。
+Windows、Python 3.11.15、Codex CLI `0.180.0-alpha.5` 已验证仓库版 Skill 发现、启用和描述解析。89 项常规测试和 6 项显式启用的 EDA 实机测试分批通过。已在 Windows 上用示例数据检查 Tk 审阅窗口显示。登录后的 Codex 弹窗续接与真实整板流程未实机验证。嘉立创 EDA V4.1.128 已实测精确查库和快照指纹。脚本只能核对录入的规则与属性，仍需人工核对资料、兼容性和实际设计。
 
 已有局部验证记录。在 Windows、Python 3.11、嘉立创 EDA 专业版 V4.1.128 上核对了关键词搜索和两个 C 编号的精确查询，并用真实查询结果与模拟定制件检查了数量合并、JSON 和 CSV 导出。
 
 ## 引脚校验与进度
 
-有效设计 BOM 发布后，按[引脚模板](skills/eda-hardware-design/assets/pinout.template.json)整理实际封装、手册出处、资源、功能、网络和引脚方向。脚本检查已声明范围内的焊盘、GPIO、保留脚、功能和网络冲突。正式登记时再次校验并生成引脚表。原理图和生产阶段继续比对实际网表。仍需人工核对手册、电气兼容性及装配。当前不自动接线或进行 PCB 布线。
+有效设计 BOM 发布后，按[引脚模板](skills/eda-hardware-design/assets/pinout.template.json)整理实际封装、手册出处、资源、功能、网络和引脚方向。脚本检查已声明范围内的焊盘、GPIO、保留脚、功能和网络冲突。正式登记时再次校验并生成引脚表。原理图和生产阶段继续比对实际网表。仍需人工核对手册、电气兼容性及装配。PCB 布线尚未实现。
 
 ```shell
 python skills/eda-hardware-design/scripts/pinout_check.py --bom "<当前 bom.json>" --pinout "<引脚 JSON>"
@@ -137,7 +137,46 @@ python skills/eda-hardware-design/scripts/layout.py --project "<项目目录>" -
 python skills/eda-hardware-design/scripts/place.py --project "<项目目录>" --layout "<放置表 JSON>"
 ```
 
-脚本在新副本中放置器件，筛查同页重叠，关闭后重开核对实际位号、物料、朝向和引脚坐标。Windows 嘉立创 EDA 专业版 V4.1.128 半离线模式已用两张图页、两颗 C1523 实测。回执 `wishboard-placement.json` 保留库映射和引脚信息。详见[器件放置指南](skills/eda-hardware-design/references/placement.md)。封装与手册对应关系、图框边界和文字遮挡仍需人工复核。尚未实现自动接线。
+脚本在新副本中放置器件，筛查同页重叠，关闭后重开核对实际位号、物料、朝向和引脚坐标。Windows 嘉立创 EDA 专业版 V4.1.128 半离线模式已用两张图页、两颗 C1523 实测。回执 `wishboard-placement.json` 保留库映射和引脚信息。详见[器件放置指南](skills/eda-hardware-design/references/placement.md)。封装与手册对应关系、图框边界和文字遮挡仍需人工复核。
+
+## 原理图自动布线
+
+放置核验通过后，Skill 根据完整的[连接要求](skills/eda-hardware-design/references/netlist-check.md)和实际引脚坐标规划直角走线，支持分支和跨页同名网络。每个引脚都需要明确所属网络或 NC。走线避开非连接标记，并为明确声明的 NC 设置引脚属性。依赖 Python 3.10+、半离线系统库和默认横向 A4 图页。
+
+```shell
+python skills/eda-hardware-design/scripts/wire.py --project "<项目目录>" --connections "<连接要求 JSON>" --plan-only
+python skills/eda-hardware-design/scripts/wire.py --project "<项目目录>" --connections "<连接要求 JSON>"
+```
+
+第一条预览走线、NC 清单 `nc_markers` 和逐页标注 `labels`。第二条在新副本中布线、调整标注、标记 NC、等待落盘，重开核对导线、文字与标记，再导出 `verified.enet` 并逐引脚比较。成功回执 `wishboard-wiring.json` 含实际标记的图页、位号、引脚号、坐标与引脚 ID。设置 NC 需要支持原理图源数据写入、画布同步和落盘等待的客户端，已在 V4.1.128 实测。仍需复核图面、NC 标记和 ERC。详见[原理图布线指南](skills/eda-hardware-design/references/wiring.md)。
+
+### 密集网络分段标注
+
+默认同页同网连续布线。需要给电源或地就近标注时，可重复指定 `--label-net`。例如下列命令只预览，核对后去掉 `--plan-only` 执行。
+
+```shell
+python skills/eda-hardware-design/scripts/wire.py --project "<项目目录>" --connections "<连接要求 JSON>" --label-net GND --label-net 3V3 --label-net VBUS --plan-only
+```
+
+仅对连接要求中已存在的指定网络生效。检查回执的 `label_nets`、各页导线和标签，重开后再用网表核对每个引脚。空间不足时短线可以延长或转弯，为相邻标签留出位置。
+
+### 图面可读性
+
+可直接说「电源和主控按功能分区，右下角留白，布线时让位号和网名避开导线」。新版自动排版将分区和禁放区传到布线阶段。横向器件上方放位号、下方放名称，竖向二端器件优先将两行文字放在同一侧。多引脚器件优先在上下方标注。网名沿线段放置。走线受阻时仅在规划阶段调整网络顺序。字号和位置会写入并重开核对，文字边界由脚本估算，仍需目视复核。手工坐标表与旧排版表没有记录的分区、留白不会自动恢复。
+
+Windows V4.1.128 半离线实测双页样例，含 4 颗 C1523 电容、2 颗 C17414 电阻、三端分支和跨页网络。重开后网表差异为零，严格 ERC 通过。另在该样例的独立副本上检查竖向器件的同侧文字和图面渲染。另用[双页多引脚测试](tests/test_complex_schematic.py)验证 48 引脚 STM32、AP2112 稳压器、Micro-USB 接口、电容和电阻，共 11 个器件、7 个网络、80 个引脚。引脚、NC 和网表比对一致，严格 ERC 通过。该样例使用模拟需求和引脚分配，仅验证绘图与连接，未验证供电、USB 通信或可生产性。
+
+## 原理图 ERC
+
+对已完成图面复核的自动布线工程，先登记布线回执中的工程文件，再运行检查。需要 Python 3.10+ 和支持原理图规则明细的专业版桌面客户端。Windows V4.1.128 半离线已实测，其他版本未实机验证。
+
+```shell
+python skills/eda-hardware-design/scripts/design_state.py --project "<项目目录>" record schematic "<回执中的工程路径>"
+python skills/eda-hardware-design/scripts/erc.py --project "<项目目录>"
+python skills/eda-hardware-design/scripts/design_state.py --project "<项目目录>" report
+```
+
+已有登记时跳过第一条。脚本打开临时副本，检查整份原理图，重新导出网表并核对全部引脚、保留脚和已声明的驱动方向。退出码 0 表示严格通过，1 表示有差异或警告，2 表示检查受阻。若只有与 NC 清单逐脚吻合的悬空警告，保留严格检查未通过的结果，在原理图检查任务中提供人工复核证据。详见[ERC 指南](skills/eda-hardware-design/references/erc.md)。
 
 ## EDA 探测
 
@@ -165,4 +204,4 @@ python skills/eda-hardware-design/scripts/netlist_check.py --help
 python skills/eda-hardware-design/scripts/netlist_check.py --requirements "<连接要求路径>" --netlist "<网表路径>"
 ```
 
-Tested on Windows 和 Python 3.11。已通过嘉立创官方简单网表和复杂样例的连接数据校验，复杂样例覆盖 496 个器件和 214 个 NC 引脚。实际双页工程从 EDA 导出到 Codex 报告的流程待实机验收。
+Tested on Windows 和 Python 3.11。已通过嘉立创官方简单网表和复杂样例的连接数据校验，复杂样例覆盖 496 个器件和 214 个 NC 引脚。Windows V4.1.128 半离线已用双页样例实测布线、重开和导出校验，覆盖 4 颗 C1523、跨页网络及 NC。ERC 实测全连接样例严格通过。双页样例的 C18.2 和 C20.1 加标记后，重开回读一致，严格 ERC 通过。复杂整板和登录后的 Codex 对话流程未实机验证。

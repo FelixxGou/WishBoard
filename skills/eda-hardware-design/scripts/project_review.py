@@ -245,6 +245,17 @@ def blockers(project):
     if "candidate" in current:
         for issue in project.read("candidate").get("issues", []):
             add(issue, "候选校验", "设计 BOM")
+    if project.wired():
+        pending = project.erc_pending()
+        if pending == "erc":
+            add("运行 erc.py 检查已登记的布线工程", "原理图 ERC", "原理图检查")
+        elif pending == "review_erc":
+            add("核对 ERC 规则、网表差异和引脚冲突", "原理图 ERC", "原理图检查")
+        elif "erc" in current and project.read("erc")["status"] == "review_nc":
+            flow = project.read("plan")["board_flow"] or {}
+            if flow.get("schematic_check") not in project.completed():
+                pins = ", ".join(p["ref"] + "." + p["pin"] for p in project.read("erc")["matched_nc"])
+                add("逐脚复核悬空警告及 NC 标记 " + pins, "原理图 ERC", "原理图检查")
     gaps, checks = project.source_policy()
     for gap in gaps:
         add(gap, "资料索引", "设计 BOM")
@@ -271,6 +282,17 @@ def blockers(project):
 def progress(project):
     state, current = project.state, project.current
     lines = ["# 项目进度", "", f"版本 r{state['revision']:04d} · 下一步 {state['next']}", ""]
+    if "erc" in current:
+        erc = project.read("erc")
+        counts = erc["rule_counts"]
+        label = {"passed": "严格通过", "failed": "未通过", "review_nc": "悬空警告待人工复核"}[erc["status"]]
+        if erc["status"] == "review_nc":
+            flow = project.read("plan")["board_flow"] or {}
+            if flow.get("schematic_check") in project.completed():
+                label = "已登记 NC 人工复核，严格检查仍有警告"
+        lines += [f"原理图 ERC · {label} · 错误组 {counts['fatalError'] + counts['error']} · "
+                  f"警告组 {counts['warn']} · 网表差异 {len(erc['comparison']['differences'])} · "
+                  f"引脚问题 {len(erc['electrical_issues'])} · `{current['erc']['path']}`", ""]
     issues = blockers(project)
     if issues:
         lines += ["## 阻塞事项与样机验证", ""]

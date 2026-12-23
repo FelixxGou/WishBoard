@@ -105,6 +105,10 @@ class LayoutTests(unittest.TestCase):
         for changed, target in ((dict(pinout, nets=["new"]), pages), (pinout, [dict(pages[0], uuid="other")])):
             with self.assertRaisesRegex(ValueError, "stale"):
                 place.prepare(bom, changed, data, target)
+        data["auto"]["rules"]["gap"] = 70
+        with self.assertRaisesRegex(ValueError, "rules changed"):
+            place.prepare(bom, pinout, data, pages)
+        data["auto"]["rules"].clear()
         data["components"][0]["x"] += 10
         with self.assertRaisesRegex(ValueError, "modified"):
             place.prepare(bom, pinout, data, pages)

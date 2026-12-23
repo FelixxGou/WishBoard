@@ -48,7 +48,7 @@ async function resolvePart(item) {
 """
 
 
-PLACE_CODE = LIBRARY_CODE + """
+CANVAS_CODE = """
 const {projectId, write, timeout} = __CLI__.args;
 const project = eda.dmt_Project, editor = eda.dmt_EditorControl;
 const parts = eda.sch_PrimitiveComponent, doc = eda.sch_Document;
@@ -84,6 +84,10 @@ async function open(page) {
     await active(page);
 }
 
+"""
+
+
+PLACE_CODE = LIBRARY_CODE + CANVAS_CODE + """
 // Resolve the complete batch before making the first change.
 const sources = [];
 for (const {page, items} of groups) {
@@ -172,6 +176,8 @@ def prepare(bom, pinout, layout, pages):
     rows = layout["components"]
     if "auto" in layout:
         auto = layout["auto"]
+        if ("rules" in auto or "rules_sha256" in auto) and fingerprint(auto["rules"]) != auto["rules_sha256"]:
+            raise ValueError("Automatic layout rules changed. Regenerate the layout")
         if (auto["pinout_sha256"] != fingerprint(pinout) or auto["components_sha256"] != fingerprint(rows)
                 or auto["pages"] != {name: g["page"] for name, g in groups.items()}):
             raise ValueError("Automatic layout is stale or modified. Regenerate it")
@@ -263,24 +269,34 @@ def blank_project(root, revision):
     return path, receipt
 
 
-def place(exe, path, groups, timeout):
+def canvas_sessions(exe, path, groups, timeout, script):
     params = {"projectId": probe.project_uuid(path), "timeout": timeout * 1000}
     # Avoid the Windows command line length limit. Only serialized JSON enters the script.
     with tempfile.TemporaryDirectory(prefix="wishboard-place-") as temp:
         code = Path(temp) / "place.js"
         data = json.dumps(groups, ensure_ascii=True, allow_nan=False)
-        code.write_text(f"const groups = JSON.parse({json.dumps(data)});\n" + PLACE_CODE, encoding="utf-8")
+        code.write_text(f"const groups = JSON.parse({json.dumps(data)});\n" + script, encoding="utf-8")
         written = probe.invoke_headless(exe, code, {**params, "write": True}, timeout, path.as_posix())
         reopened = probe.invoke_headless(exe, code, {**params, "write": False}, timeout, path.as_posix())
-    components = verify(groups, written, reopened)
+    return written, reopened
+
+
+def validate_pages(exe, path, timeout):
     files = {}
     for file in path.parent.rglob("*.esch2"):
         checked = probe.run_cli(exe, ["format", "validate", "--file", str(file)], timeout)
         if not isinstance(checked, dict) or checked.get("ok") is not True:
             raise probe.ProbeError(f"Page format validation failed: {file.name}")
         files[file.relative_to(path.parent).as_posix()] = checksum(file)
+    return files
+
+
+def place(exe, path, groups, timeout):
+    written, reopened = canvas_sessions(exe, path, groups, timeout, PLACE_CODE)
+    components = verify(groups, written, reopened)
+    files = validate_pages(exe, path, timeout)
     return {"ok": True, "status": "components_placed", "schematic_complete": False,
-            "project_uuid": params["projectId"], "sources": written["sources"],
+            "project_uuid": probe.project_uuid(path), "sources": written["sources"],
             "components": components, "placed_files": files}
 
 
@@ -325,7 +341,8 @@ def main(argv=None):
         if schematic.preflight(root) != (root, revision):
             raise ValueError("Pinout changed during placement")
         result.update(path=path.relative_to(root).as_posix(), pinout_revision=revision,
-                      placement_sha256=bom["placement_sha256"], layout_sha256=fingerprint(layout))
+                      placement_sha256=bom["placement_sha256"], layout_sha256=fingerprint(layout),
+                      layout_rules=layout.get("auto", {}).get("rules", {}))
         with (folder / "wishboard-placement.json").open("x", encoding="utf-8") as output:
             json.dump(result, output, ensure_ascii=False, indent=2)
     except (probe.ProbeError, OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:

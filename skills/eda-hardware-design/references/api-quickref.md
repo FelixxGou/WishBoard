@@ -56,6 +56,42 @@
 
 `ISCH_PrimitiveComponent` 的无参 getter 使用 `getState_` 前缀。字符串字段有 `PrimitiveId`、`Designator`、`ManufacturerId`、`SupplierId`，后三者需检查缺失。数值字段为 `X`、`Y`、`Rotation`，布尔字段为 `Mirror`、`AddIntoBom`、`AddIntoPcb`。通过 `Component`、`Symbol`、`Footprint` 读取库对象标识。来源库 UUID 与工程库 UUID 可能不同，分别记录并对比同一工程保存前后结果。
 
+## 原理图导线与网表回读
+
+2026-12-23 核实[官方指南](https://prodocs.lceda.cn/cn/api/guide/)、[调用说明](https://prodocs.lceda.cn/cn/api/guide/invoke-apis.html)、[API 参考](https://prodocs.lceda.cn/cn/api/reference/pro-api.html)与桌面版 `doc api --class-name SCH_PrimitiveWire --method-name create`。以下调用已在 Windows 嘉立创 EDA 专业版 V4.1.128 半离线模式实测。
+
+- `eda.sch_PrimitiveWire.create(line: number[] | number[][], net?: string, color?: string | null, lineWidth?: number | null, lineType?: ESCH_PrimitiveLineType | null)` 异步返回导线对象，取得失败时停止。同页同网的相连折线作为一组传入，端点使用实际引脚坐标。交叉本身无法证明连通。分支落在主干上时需回读拆段和导出结果。
+- `eda.sch_PrimitiveWire.getAll(net?: string | string[]): Promise<ISCH_PrimitiveWire[]>` 读取当前页。用 `getState_Net(): string`、`getState_Line(): number[] | number[][]` 核对网络及线段。实测连续拐角和分支可能返回分别成对的起止坐标，按同一页、网络和轴合并区间比较。
+- [`eda.sch_ManufactureData.getNetlistFile(fileName?: string, netlistType?: ESYS_NetlistType): Promise<File | undefined>`](https://prodocs.lceda.cn/cn/api/reference/pro-api.sch_manufacturedata.getnetlistfile.html) 在新会话中打开全部目标图页后传 `"JLCEDA"`，用 `File.text()` 读取专业版网表。实测为 JSON 2.0.0。使用画布重建结果，必须验证位号、引脚、网络和 NC。
+
+2026-12-23 补测 Windows V4.1.128 同页同名网络。分别调用 `eda.sch_PrimitiveWire.create(lines, net)` 创建互不接触的同名导线，各自返回独立的图元 ID 和可见 `Name` 属性。重开后 `getState_Line()` 可按线段检查标签锚点，专业版导出网表将同名端点列在相同网络。仅凭图面或同名文本无法证明实际连接，必须核对网表。跨版本行为未实机验证。
+
+## 原理图文字与网络标签
+
+2026-12-23 复核官方指南、调用说明、API 参考和国内桌面专业版 V4.1.128 的 `doc api --class-name SCH_PrimitiveAttribute`。以下均为 Beta，其他版本未实机验证。
+
+- [`eda.sch_PrimitiveAttribute.getAll(parentPrimitiveId?: string): Promise<Array<ISCH_PrimitiveAttribute>>`](https://prodocs.lceda.cn/cn/api/reference/pro-api.sch_primitiveattribute.getall.html) 不传参数时查询当前页。用 `getState_ParentPrimitiveId()` 匹配器件或导线，`getState_PrimitiveId()` 取得属性 ID。读取 `getState_Key()`、`getState_Value()`、`getState_KeyVisible()` 和 `getState_ValueVisible()`。实测器件名称可能是 `={Value}`，保留表达式，估宽时引用同一器件的属性值。
+- [`eda.sch_PrimitiveAttribute.modify(primitiveId: string | ISCH_PrimitiveAttribute, property: ISCH_PrimitiveAttributeModifyOptions): Promise<ISCH_PrimitiveAttribute | undefined>`](https://prodocs.lceda.cn/cn/api/reference/pro-api.sch_primitiveattribute.modify.html) 仅传 `x`、`y`、`rotation`、`fontSize` 和 [`alignMode`](https://prodocs.lceda.cn/cn/api/reference/pro-api.esch_primitivetextalignmode.html)。坐标和字号单位为 10 mil。对齐枚举按左、中、右分列，每列按上、中、下排列，取值 1 至 9。修改后重新查询，核对 `getState_X()`、`getState_Y()`、`getState_Rotation()`、`getState_FontSize()`、`getState_AlignMode()`。
+- V4.1.128 实测创建具名导线会自动生成可见 `Name` 属性。保存前 `sch_PrimitiveWire.getAll()` 可能仍为空，使用 `create` 返回对象的 `getState_PrimitiveId()` 匹配该属性。此时额外调用 `eda.sch_PrimitiveAttribute.createNetLabel(x: number, y: number, net: string)` 会重复显示标签。
+- 实验性图面复核可用 [`eda.sch_Document.renderRegion(options: ISCH_DocumentRenderRegionOptions): Promise<TSCH_SourceResult<File>>`](https://prodocs.lceda.cn/cn/api/reference/pro-api.sch_document.renderregion.html)。已打开的工程用 `projectId`、`schematicName`、`pageName`、`region`、`width` 和 `format` 指定区域，文件在会话内读取。仅用于开发核对，不作为生产验收依据。
+
+## 原理图非连接标记
+
+2026-12-23 核对官方指南、调用说明、API 参考及 Windows 专业版 V4.1.128 的 `doc api`。以下为 Beta 接口，其他版本未实机验证。
+
+- [器件引脚](https://prodocs.lceda.cn/cn/api/reference/pro-api.isch_primitivecomponentpin.html)由上表的 `getAllPinsByPrimitiveId` 返回。本机回读 `primitiveId` 为完整引脚 ID，`noConnected` 为布尔值。不要按引脚号拼接 ID。
+- [`eda.sch_SourcePin.setNoConnect(options: ISCH_SourcePinNoConnectOptions): Promise<TSCH_SourceResult<ISCH_SourcePinNoConnectResult>>`](https://prodocs.lceda.cn/cn/api/reference/pro-api.sch_sourcepin.setnoconnect.html) 自 V4.1.116 提供。传 `projectId`、`schematicName`、`pageName`、器件的 `primitiveId`、引脚的 `pinId` 和 `noConnect: true`。标记是引脚属性。核对 `ok`、`value.primitiveId`、`value.pinId` 和 `value.noConnect`，写入成功仍需等落盘和画布同步。
+- [`eda.sch_SourceDocument.waitForPersistReady(options: ISCH_SourceIdentity & ISCH_SourceDocumentWaitPersistOptions): Promise<TSCH_SourceResult<{ waitedMs: number, pendingDocs: string[] } | { notApplicable: true, waitedMs: number }>>`](https://prodocs.lceda.cn/cn/api/reference/pro-api.sch_sourcedocument.waitforpersistready.html) 自 V4.1.106 提供。版本差异记录（2026-12-23）　网页签名如上，V4.1.128 本机 CLI 将标识参数列为 `{ projectId: string }`，本机实测传 `projectId` 和 `timeoutMs` 可等待整个工程落盘。检查 `ok`，本流程只处理文件夹工程，不接受 `value.notApplicable` 或仍有待落盘文档。
+- [`eda.sch_Document.waitForAllDocsConsistent(params?: ISCH_DocumentWaitForAllDocsConsistentParams): Promise<ISCH_DocumentWaitForAllDocsConsistentResult>`](https://prodocs.lceda.cn/en/api/reference/pro-api.sch_document.waitforalldocsconsistent.html) 自 V4.1.118 提供。原理图画布激活时传 `{timeoutMs}`。所有写入完成后等待一次，要求 `ok` 为真，再回读画布。与磁盘等待分别检查。
+
+## 原理图 ERC
+
+2026-12-23 核对[原理图规则检查类](https://prodocs.lceda.cn/cn/api/reference/pro-api.sch_drc.html)、[违规图元](https://prodocs.lceda.cn/cn/api/reference/pro-api.isch_drcerrorprimitive.html)和 Windows 专业版 V4.1.128 的 `doc api --class-name SCH_Drc --method-name check`。原理图电气检查使用 Beta 接口 `eda.sch_Drc`。
+
+- `eda.sch_Drc.check(strict: boolean, userInterface: boolean, includeVerboseError: true): Promise<Array<ISCH_DrcError>>`。传 `true, false, true` 读取整份当前原理图的违规组。保留 `type`、`rule` 和 `primitives`。实测 `CHECKFLOATPIN` 以 `sheet` 标识图页，`designator` 是位号，`name` 是引脚号。
+- `eda.sch_Drc.check(strict: boolean, userInterface: boolean, includeVerboseError: false): Promise<boolean>`。传 `true, false, false`，有警告也返回 false。依赖画布，使用新会话打开所有目标图页后检查，再复用上文的网表导出接口。
+- 版本差异记录（2026-12-23）　[英文详细模式文档](https://prodocs.lceda.cn/en/api/reference/pro-api.sch_drc.check_1.html)标注 V4.2，国内版 V4.1.128 本机文档和双页实测已提供明细。其他版本未实机验证。明细缺失或与布尔结果矛盾时停止，不降级为仅检查网表。
+
 ## 自动排版几何
 
 2026-12-22 复核[符号几何接口](https://prodocs.lceda.cn/cn/api/reference/pro-api.lib_symbol.getgeometry.html)并在 V4.1.128 半离线模式实测。排版复用上表两个查库接口。`getGeometry` 自 V4.1.91 提供，读取 `fullBBox.minX/minY/maxX/maxY`，各引脚的 `pinNumber`、`x`、`y` 和 `side` 均相对符号锚点解释。排版只旋转不镜像，画布回读角为 90° 时局部偏移 `(x,y)` 转为 `(-y,x)`。引脚偏移不取整。图框工作区是针对默认 A4 的预留区域，未从 API 自动识别任意图框。

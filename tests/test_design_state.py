@@ -5,6 +5,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,12 +16,14 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "skills/eda-hardware-design/scri
 sys.path.insert(0, str(SCRIPTS))
 import bom
 import design_state
+import erc
 import pinout_check
 import part_search
 import place
 import layout as auto_layout
 import probe
 import schematic
+import wire
 from requirements_check import fingerprint
 
 
@@ -422,12 +425,13 @@ class RevisionTests(unittest.TestCase):
         self.cli("record", "pinout", self.write("pinout.json", pins))
         return pins, self.init_cli()
 
-    @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in EDA automatic layout")
-    def test_desktop_layout(self):
+    def desktop_layout(self):
         refs = ["C17", "C18", "C19", "C20"]
         self.desktop_capacitors(refs)
-        rules = self.write("rules.json", {"groups": [{"page": "电源", "refs": refs[:2]},
-                                                     {"page": "MCU", "refs": refs[2:]}]})
+        rules = self.write("rules.json", {
+            "groups": [{"page": "电源", "refs": refs[:2], "bounds": [300, 350, 860, 630]},
+                       {"page": "MCU", "refs": refs[2:]}],
+            "keepouts": [{"page": "MCU", "bounds": [70, 240, 180, 340]}]})
         args = ["--project", str(self.root)]
         output = StringIO()
         with redirect_stdout(output), redirect_stderr(output):
@@ -440,7 +444,9 @@ class RevisionTests(unittest.TestCase):
         out = StringIO()
         with redirect_stdout(out), redirect_stderr(out):
             self.assertEqual(place.main(args + ["--layout", str(self.root / "auto.json")]), 0, out.getvalue())
-        rows = json.loads(out.getvalue())["components"]
+        placed = json.loads(out.getvalue())
+        self.assertEqual(placed["layout_rules"], design_state.load(rules))
+        rows = placed["components"]
         for row in planned["components"]:
             actual = rows[row["ref"]]
             self.assertEqual((actual["x"], actual["y"]), (row["x"], row["y"]))
@@ -451,6 +457,91 @@ class RevisionTests(unittest.TestCase):
             self.assertEqual(pin_a["y"], pin_b["y"])
             self.assertLess(pin_a["x"], pin_b["x"])
         self.assertEqual(self.cli("status")["next"], "schematic")
+
+    @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in EDA automatic layout")
+    def test_desktop_layout(self):
+        self.desktop_layout()
+
+    @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in EDA schematic wiring")
+    def test_desktop_wiring(self):
+        self.desktop_wiring(nc=True)
+
+    @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in EDA strict ERC")
+    def test_desktop_erc(self):
+        self.desktop_wiring(nc=False)
+
+    def desktop_wiring(self, nc):
+        self.desktop_layout()
+
+        def pin(ref, number):
+            return {"ref": ref, "pin": str(number)}
+
+        spec = {"components": ["C17", "C18", "C19", "C20"], "nets": {
+            "N0": [pin("C17", 2), pin("C18", 1)], "N1": [pin("C19", 2), pin("C20", 2)],
+            "LINK": [pin("C17", 1), pin("C19", 1)]}, "nc": [pin("C18", 2), pin("C20", 1)]}
+        if not nc:
+            spec["nets"]["RETURN"] = spec["nc"]
+            spec["nc"] = []
+        args = ["--project", str(self.root), "--connections", str(self.write("nets.json", spec)),
+                "--timeout", "150"]
+        original = {p: design_state.checksum(p) for p in self.root.glob("placed-r*/**/*.esch2")}
+        if nc:
+            # A completely unwired control must still flag both declared and unintended floats.
+            placed = next(self.root.glob("placed-r*/*.eprj3"))
+            # Even opening the editor for a read can rewrite a page. Keep the placement receipt valid.
+            source = shutil.copytree(placed.parent, self.root / "unwired-control") / placed.name
+            pages = design_state.load(next(self.root.glob("eda-r*/wishboard-init.json")))["pages"]
+            groups = [{"page": p["uuid"], "name": p["name"]} for p in pages if p["type"] == "schematic_page"]
+            params = dict(groups=groups, projectId=probe.project_uuid(source.resolve()), timeout=55000)
+            response = probe.invoke_headless(probe.find_eda(None), erc.CHECK, params, 60, source.resolve().as_posix())
+            control = erc.evaluate(response, {g["page"]: g["name"] for g in groups}, spec,
+                                   design_state.Project(self.root).read("pinout"))
+            self.assertFalse(control["strict_passed"])
+            self.assertEqual(control["status"], "failed")
+            self.assertEqual(control["matched_nc"], spec["nc"])
+            self.assertTrue(control["comparison"]["differences"])
+        preview = StringIO()
+        with redirect_stdout(preview), redirect_stderr(preview):
+            self.assertEqual(wire.main(args + ["--plan-only"]), 0, preview.getvalue())
+        planned = json.loads(preview.getvalue())
+        markers = planned["nc_markers"]
+        self.assertEqual(set(planned["labels"]), set(planned["routes"]))
+        for page, labels in planned["labels"].items():
+            self.assertCountEqual([row["owner"] for row in labels if row["kind"] == "net"],
+                                  [row["net"] for row in planned["routes"][page]])
+            self.assertEqual(sum(row["key"] == "Designator" for row in labels), 2)
+            self.assertEqual(sum(row["value"] == "={Value}" for row in labels), 2)
+        self.assertCountEqual([dict(ref=m["ref"], pin=m["pin"]) for m in markers], spec["nc"])
+        self.assertFalse(list(self.root.glob("wired-r*")))
+        out = StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            self.assertEqual(wire.main(args), 0, out.getvalue())
+        result = json.loads(out.getvalue())
+        self.assertTrue(original)
+        self.assertTrue(all(design_state.checksum(p) == digest for p, digest in original.items()))
+        self.assertEqual(self.cli("status")["next"], "schematic")
+        self.assertEqual(result["comparison"]["differences"], [])
+        self.assertEqual(result["labels"], planned["labels"])
+        self.assertCountEqual(markers, [{k: v for k, v in m.items() if k != "pin_id"}
+                                        for m in result["nc_markers"]])
+        self.assertEqual(len({m["page"] for m in markers}), len(spec["nc"]))
+        path = self.root / result["path"]
+        _, actual = wire.netlist_check.parse_netlist(design_state.load(path.parent / "verified.enet"))
+        self.assertEqual(actual, wire.netlist_check.parse_requirements(spec)[2])
+        with redirect_stderr(StringIO()):
+            self.assertEqual(wire.main(args), 2)
+        self.assertEqual(self.cli("record", "schematic", path)["next"], "erc")
+        output = StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            self.assertEqual(erc.main(["--project", str(self.root)]), 0, output.getvalue())
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["status"], "passed", report)
+        self.assertTrue(report["strict_passed"])
+        self.assertEqual(report["violations"], [])
+        self.assertEqual(len(report["pages"]), 2)
+        self.assertEqual(self.cli("status")["current"]["erc"]["sha256"], report["sha256"])
+        self.write(path.parent / "verified.enet", {})
+        self.assertIn("modified", self.cli("status", code=2)["error"])
 
     @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in EDA system library test")
     def test_desktop_placement(self):
@@ -500,6 +591,67 @@ class RevisionTests(unittest.TestCase):
         self.assertEqual(self.generate("--coverage", coverage)["grade"], "design")
         self.cli("record", "pinout", self.write("pins.json", self.pins()))
         return coverage
+
+    def test_erc_archive_review_and_invalidation(self):
+        coverage = self.board_to_pinout()
+        rev = self.cli("status")["current"]["pinout"]["revision"]
+        folder = self.root / f"wired-r{rev:04d}"
+        folder.mkdir()
+        path = self.write(folder / "check.eprj3", {})
+        page = self.write(folder / "A.esch2", {})
+        pins = [{"ref": ref, "pin": "1"} for ref in self.part["refs"]]
+        nc = [{"ref": "MIC1", "pin": "2"}]
+        spec = self.write(folder / "connections.json", {"components": self.part["refs"],
+                          "nets": {"CLK": pins}, "nc": nc})
+        devices = {ref: {"props": {"Designator": ref}, "pinInfoMap": {
+            "1": {"number": "1", "net": "CLK"}}} for ref in self.part["refs"]}
+        devices["MIC1"]["pinInfoMap"]["2"] = {"number": "2", "net": ""}
+        export = self.write(folder / "verified.enet", {"version": "2.0.0", "components": devices})
+        self.write(folder / "wishboard-wiring.json", {
+            "path": path.relative_to(self.root).as_posix(), "pinout_revision": rev,
+            "status": "wiring_verified", "comparison": {"ok": True},
+            "wired_files": {page.name: design_state.checksum(page)},
+            "checksums": {p.name: design_state.checksum(p) for p in (spec, export, path)}})
+        self.assertEqual(self.cli("record", "schematic", path)["next"], "erc")
+        self.generate("--grade", "schematic", "--coverage", coverage, "--connections", spec,
+                      "--netlist", export)
+        review = self.write("manual.json", {})
+        self.cli("complete", "TASK-4", review, code=2)
+        item = {"primitiveId": "p", "sheet": "A", "designator": "MIC1", "name": "2"}
+        row = {"type": "warn", "rule": "CHECKFLOATPIN", "primitives": [item]}
+
+        def check(rule):
+            data = {"rows": [rule], "passed": False, "netlist": export.read_text("utf-8")}
+            tree = {"version": "test", "pages": [{"uuid": "A", "name": "A", "type": "schematic_page"}]}
+            out = StringIO()
+            with patch.object(probe, "find_eda"), patch.object(probe, "require_schematic", return_value=tree), \
+                    patch.object(probe, "invoke_headless", return_value=data) as invoke, \
+                    redirect_stdout(out), redirect_stderr(out):
+                self.assertEqual(erc.main(["--project", str(self.root)]), 1, out.getvalue())
+            self.assertFalse(Path(invoke.call_args.args[-1]).exists())
+            return json.loads(out.getvalue())
+
+        failed = check(dict(row, type="error"))
+        self.assertEqual(failed["next"], "review_erc")
+        self.cli("complete", "TASK-4", review, code=2)
+        result = check(row)
+        self.assertEqual(result["next"], "review_nc")
+        self.assertIn("MIC1.2", self.cli("status")["report"])
+        evidence = {"erc_sha256": result["sha256"], "reviewed_nc": nc, "review": "模拟核对"}
+        for bad in (dict(erc_sha256=failed["sha256"]), dict(reviewed_nc=[]), dict(review=" ")):
+            self.cli("complete", "TASK-4", self.write(review, {**evidence, **bad}), code=2)
+        self.cli("complete", "TASK-4", self.write(review, evidence))
+        status = self.cli("status")
+        self.assertNotIn("MIC1.2", status["report"])
+        self.assertIn("已登记 NC 人工复核", status["report"])
+        extra = self.write(folder / "B.esch2", {})
+        self.assertIn("pages changed", self.cli("status", code=2)["error"])
+        extra.unlink()
+        self.generate("--grade", "design", "--coverage", coverage)
+        state = self.cli("status")
+        self.assertNotIn("erc", state["current"])
+        self.assertNotIn("TASK-4", state["completed"])
+        self.assertEqual(sum(row["stage"] == "erc" for row in state["stale"]), 2)
 
     def test_grade_coverage_and_netlist(self):
         coverage = self.board_to_pinout()
