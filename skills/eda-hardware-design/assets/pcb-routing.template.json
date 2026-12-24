@@ -1,0 +1,11 @@
+{
+  "grid_mm": 0.1016,
+  "clearance_mm": 0.17,
+  "edge_mm": 0.4,
+  "via_mm": {"diameter": 0.61, "hole": 0.31},
+  "keepouts_mm": [[6.08, 0, 13.92, 6.11], [3.8, 0, 16.4, 1.71]],
+  "classes": [
+    {"name": "signals", "nets": ["USB_DM", "USB_DP", "BOOT0", "NRST"], "width_mm": 0.16},
+    {"name": "power", "nets": ["VBUS", "GND", "3V3"], "width_mm": 0.18}
+  ]
+}

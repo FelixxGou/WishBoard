@@ -41,6 +41,12 @@ wishboard-placement.json
 placed-r[0-9]*/
 wishboard-wiring.json
 wired-r[0-9]*/
+pcb-r[0-9]*/
+wishboard-pcb.json
+pcb-layout-r[0-9]*/
+wishboard-pcb-layout.json
+pcb-routed-r[0-9]*/
+wishboard-pcb-routing.json
 eda-r[0-9]*/
 .wishboard/
 

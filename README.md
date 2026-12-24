@@ -1,5 +1,5 @@
 # WishBoard
-面向 Codex 的嘉立创 EDA 专业版硬件设计 Skill，支持自然语言需求澄清、任务规划与批准、资料索引、器件选型与分级 BOM、引脚分配校验、进度报告、工程探测、原理图工程初始化、自动排版、器件放置、原理图布线、ERC 和网表语义校验。
+面向 Codex 的嘉立创 EDA 专业版硬件设计 Skill，支持自然语言需求澄清、任务规划与批准、资料索引、器件选型与分级 BOM、引脚分配校验、进度报告、工程探测、原理图工程初始化、自动排版、器件放置、原理图布线、ERC、网表语义校验、PCB 初始化、原理图同步、PCB 顶层器件布局、外层本地寻路和 DRC。
 
 #嘉立创EDA AI生态热身赛
 
@@ -9,7 +9,7 @@
 
 各客户端均从 [skills/eda-hardware-design/SKILL.md](skills/eda-hardware-design/SKILL.md) 所在目录安装 Skill，并保留相对目录结构。
 
-> This skill should be used when the user wants to design a circuit board, turn a hardware idea into testable requirements (硬件需求澄清、设计需求书), plan hardware tasks and dependencies (硬件任务规划、任务列表批准), review hardware project progress or pin assignments (硬件项目进度、引脚分配、引脚冲突), or use 嘉立创EDA、立创EDA or EasyEDA Pro for 原理图、原理图自动排版、器件放置、位号避让、网络标签、原理图布线、自动接线、NC 非连接标记、PCB、布线、网表、DRC、ERC、选型、BOM or project inspection.
+> This skill should be used when the user wants to design a circuit board, turn a hardware idea into testable requirements (硬件需求澄清、设计需求书), plan hardware tasks and dependencies (硬件任务规划、任务列表批准), review hardware project progress or pin assignments (硬件项目进度、引脚分配、引脚冲突), or use 嘉立创EDA、立创EDA or EasyEDA Pro for 原理图、原理图自动排版、器件放置、位号避让、网络标签、原理图布线、自动接线、NC 非连接标记、PCB、PCB 自动布局、元器件布局、PCB 本地布线、走线、布线、网表、DRC、ERC、选型、BOM or project inspection.
 
 ### Codex
 
@@ -98,7 +98,7 @@ Windows、Python 3.11.15、Codex CLI `0.180.0-alpha.5` 已验证仓库版 Skill 
 
 ## 引脚校验与进度
 
-有效设计 BOM 发布后，按[引脚模板](skills/eda-hardware-design/assets/pinout.template.json)整理实际封装、手册出处、资源、功能、网络和引脚方向。脚本检查已声明范围内的焊盘、GPIO、保留脚、功能和网络冲突。正式登记时再次校验并生成引脚表。原理图和生产阶段继续比对实际网表。仍需人工核对手册、电气兼容性及装配。PCB 布线尚未实现。
+有效设计 BOM 发布后，按[引脚模板](skills/eda-hardware-design/assets/pinout.template.json)整理实际封装、手册出处、资源、功能、网络和引脚方向。脚本检查已声明范围内的焊盘、GPIO、保留脚、功能和网络冲突。正式登记时再次校验并生成引脚表。原理图和生产阶段继续比对实际网表。仍需人工核对手册、电气兼容性及装配。
 
 ```shell
 python skills/eda-hardware-design/scripts/pinout_check.py --bom "<当前 bom.json>" --pinout "<引脚 JSON>"
@@ -177,6 +177,42 @@ python skills/eda-hardware-design/scripts/design_state.py --project "<项目目�
 ```
 
 已有登记时跳过第一条。脚本打开临时副本，检查整份原理图，重新导出网表并核对全部引脚、保留脚和已声明的驱动方向。退出码 0 表示严格通过，1 表示有差异或警告，2 表示检查受阻。若只有与 NC 清单逐脚吻合的悬空警告，保留严格检查未通过的结果，在原理图检查任务中提供人工复核证据。详见[ERC 指南](skills/eda-hardware-design/references/erc.md)。
+
+## PCB 初始化与同步
+
+按 [PCB 初始化指南](skills/eda-hardware-design/references/pcb.md)准备并复核矩形板框、铜层数、默认走线宽度与走线间距。在已登记原理图检查和规则证据的整板项目中运行。依赖 Python 3.10+、半离线桌面端和系统库。
+
+```shell
+python skills/eda-hardware-design/scripts/pcb.py --check-rules "<规则 JSON 路径>"
+python skills/eda-hardware-design/scripts/pcb.py --project "<项目目录>" --plan-only
+python skills/eda-hardware-design/scripts/pcb.py --project "<项目目录>"
+```
+
+已有初始化副本时，执行 `python skills/eda-hardware-design/scripts/pcb.py --project "<项目目录>" --recheck`，在临时副本上重开核验。新报告输出至标准输出，保留原工程和回执。
+
+Windows V4.1.128 实测两层和四层矩形板，保存重开后核对 11 个器件、7 个网络和 80 个焊盘，含 37 个 NC。该版本原生保存的文件在严格模式下有 4 个元数据缺字段错误。脚本精确匹配这 4 条记录后用官方兼容模式复验，实测 0 错误、4 警告，严格报告保留在 `format.strict`。其他格式错误仍阻塞布局。
+
+## PCB 元器件自动布局
+
+可以说「将 USB 接口放到指定位置，电源和主控分区，去耦电容靠近主控，避开安装孔」。先按[布局指南](skills/eda-hardware-design/references/pcb-layout.md)核实机械尺寸与方向，准备[布局约束](skills/eda-hardware-design/assets/pcb-layout.template.json)。需要当前初始化副本、Python 3.10+ 和支持封装边界查询的专业版桌面端。
+
+```shell
+python skills/eda-hardware-design/scripts/pcb_layout.py --project "<项目目录>" --rules "<布局约束路径>" --plan-only
+python skills/eda-hardware-design/scripts/pcb_layout.py --project "<项目目录>" --rules "<布局约束路径>"
+```
+
+Windows V4.1.128 半离线实测 60 × 40 mm 四层板，11 个顶层器件。支持固定锚点、直角旋转、功能分区、矩形禁放区、板边与封装间距、按网络和就近要求选位。保存新副本后重开核对坐标、外包框、80 个焊盘与 7 个网络。人工复核后用返回的 `receipt` 登记布局任务。仅验证几何和连接，接口可用性、丝印、散热、去耦路径和装配仍需复核。
+
+## PCB 本地布线
+
+从已复核并登记的布局副本开始。按[本地布线指南](skills/eda-hardware-design/references/pcb-routing.md)确认网络分组、走线顺序、线宽、间距、禁布区及过孔。使用 Python 3.10+ 标准库实现八方向 A*，支持顶层走线和通孔换至底层。嘉立创 EDA 负责读取板图、按指定坐标逐段写入、保存重开和 DRC。禁止调用内置自动布线。预览也需要桌面端。
+
+```shell
+python skills/eda-hardware-design/scripts/pcb_route.py --project "<项目目录>" --rules "<布线规则路径>" --plan-only
+python skills/eda-hardware-design/scripts/pcb_route.py --project "<项目目录>" --rules "<布线规则路径>"
+```
+
+Windows V4.1.128 半离线实测，四电容双层板从 4 条飞线降至 0，重开后 12 段导线、0 个过孔，DRC 通过。另用[规则示例](skills/eda-hardware-design/assets/pcb-routing.template.json)验证四层板的外层布线。重开回读 136 段铜线和 15 个过孔，36 条飞线归零，保留原有 9 项 J1 焊盘与板框间距问题，脚本返回 1 并拦截登记。两个样例的文件格式均为兼容通过。示例仅验证单端连通性，差分、等长、受控阻抗、铺铜及生产文件交付尚未实现。
 
 ## EDA 探测
 

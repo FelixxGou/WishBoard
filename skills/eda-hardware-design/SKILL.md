@@ -1,12 +1,12 @@
 ---
 name: eda-hardware-design
-description: "This skill should be used when the user wants to design a circuit board, turn a hardware idea into testable requirements (硬件需求澄清、设计需求书), plan hardware tasks and dependencies (硬件任务规划、任务列表批准), review hardware project progress or pin assignments (硬件项目进度、引脚分配、引脚冲突), or use 嘉立创EDA、立创EDA or EasyEDA Pro for 原理图、原理图自动排版、器件放置、位号避让、网络标签、原理图布线、自动接线、NC 非连接标记、PCB、布线、网表、DRC、ERC、选型、BOM or project inspection."
+description: "This skill should be used when the user wants to design a circuit board, turn a hardware idea into testable requirements (硬件需求澄清、设计需求书), plan hardware tasks and dependencies (硬件任务规划、任务列表批准), review hardware project progress or pin assignments (硬件项目进度、引脚分配、引脚冲突), or use 嘉立创EDA、立创EDA or EasyEDA Pro for 原理图、原理图自动排版、器件放置、位号避让、网络标签、原理图布线、自动接线、NC 非连接标记、PCB、PCB 自动布局、元器件布局、PCB 本地布线、走线、布线、网表、DRC、ERC、选型、BOM or project inspection."
 license: MIT
 ---
 
 # EDA 硬件设计
 
-根据用户意图进入需求澄清、任务规划、器件选型与 BOM、引脚分配、原理图初始化、自动排版、器件放置与布线、原理图 ERC、工程探测或网表校验。只查料、查版本、查图页或核对已有清单时直接进入对应流程。
+根据用户意图进入需求澄清、任务规划、器件选型与 BOM、引脚分配、原理图初始化、自动排版、器件放置与布线、原理图 ERC、PCB 初始化与布局、PCB 本地布线与 DRC、工程探测或网表校验。只查料、查版本、查图页或核对已有清单时直接进入对应流程。
 用用户的语言说清结论、影响和需要决定的事。避免反复介绍技能、脚本和内部流程，接受意思明确的自然回答，无需指定回复口令。
 
 ## 接续设计项目
@@ -48,6 +48,9 @@ license: MIT
 6. 放置已核验且获得布线授权后，按[原理图布线指南](references/wiring.md)核对完整连接要求和 NC，运行 `scripts/wire.py`。需要同页多处同名引出时对指定网络使用 `--label-net`，核对每个分支的标签和全部端点。只为明确列入 `nc` 的引脚设置非连接标记，检查 `labels` 的位号、名称和网络标签，核对 `nc_markers` 与导出网表。不得把漏接当成 NC。区分预览、重开核验和人工复核。失败保留副本，禁止重复写入。
 7. 已登记自动布线工程后，按[原理图 ERC 指南](references/erc.md)运行 `scripts/erc.py`，逐项报告规则、引脚和网表问题。仅有已声明 NC 警告仍需用户逐脚复核，不得代填复核证据或声称严格通过。
 8. 原理图和生产 BOM 还需核对网表及已登记文件。仅以相应等级已通过的记录报告进度，交付签字需单独取得。
+9. 用户要求初始化 PCB 或将原理图同步到 PCB 时，按 [PCB 初始化指南](references/pcb.md)核对板框、层数、线宽和间距。复核并登记规则，运行 `scripts/pcb.py --project "<项目目录>" --plan-only` 后再创建独立副本。已有回执用 `--recheck` 复检。报告器件、封装、焊盘及格式检查模式，兼容通过时列明严格检查结果和警告。遇到 `pcb_format_review` 暂停布局。初始化副本不能登记为布局或成品。
+10. PCB 初始化后，按 [PCB 布局指南](references/pcb-layout.md)收集机械约束、固定锚点、朝向、功能分区、禁放区和就近要求。用 `scripts/pcb_layout.py` 先预览，再在独立副本中布局。报告实际位置、间距与网表复核结果，保留格式警告。人工复核通过后才登记布局回执。
+11. PCB 布线按[本地布线指南](references/pcb-routing.md)核对登记布局、线宽、间距、网络分组、禁布区和过孔参数。只用 `scripts/pcb_route.py` 在本地计算路径，禁止调用嘉立创内置自动布线。先预览再写独立副本，核对铜线、飞线、网表和完整 DRC。单端连通不能证明差分或阻抗达标。未通过或缺少人工复核时禁止登记。
 
 ## 工程探测
 
@@ -66,6 +69,6 @@ license: MIT
 ## 后续阶段的约束
 
 - 需求书确认、任务列表批准、交付签字是三个独立的人工作业卡点。
-- 原理图支持自动排版、放置和按已确认网络布线。PCB 布线尚未实现。用 `record` 登记已复核的实际文件，探测成功、草稿或脚本执行完成都不能证明已完成设计。
+- 原理图支持自动排版、放置和按已确认网络布线。PCB 支持顶层器件布局和外层单端走线。用 `record` 登记已复核的实际文件，探测成功、草稿或脚本执行完成都不能证明已完成设计。
 - DRC 与 ERC 之外，校验还应核对网表语义，包括引脚、跨页网络、NC 和器件数量。
 - 工程路径仅在运行时提供。密钥、工程文件和生成产物保存在仓库外。

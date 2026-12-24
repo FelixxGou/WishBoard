@@ -1,0 +1,11 @@
+{
+  "width_mm": 60,
+  "height_mm": 40,
+  "copper_layers": 4,
+  "track_mm": {
+    "min": 0.15,
+    "preferred": 0.25,
+    "max": 2
+  },
+  "track_gap_mm": 0.16
+}

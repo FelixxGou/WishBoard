@@ -92,6 +92,41 @@
 - `eda.sch_Drc.check(strict: boolean, userInterface: boolean, includeVerboseError: false): Promise<boolean>`。传 `true, false, false`，有警告也返回 false。依赖画布，使用新会话打开所有目标图页后检查，再复用上文的网表导出接口。
 - 版本差异记录（2026-12-23）　[英文详细模式文档](https://prodocs.lceda.cn/en/api/reference/pro-api.sch_drc.check_1.html)标注 V4.2，国内版 V4.1.128 本机文档和双页实测已提供明细。其他版本未实机验证。明细缺失或与布尔结果矛盾时停止，不降级为仅检查网表。
 
+## PCB 同步、板框与默认规则
+
+2026-12-23 核对[官方参考](https://prodocs.lceda.cn/cn/api/reference/pro-api)、[调用说明](https://prodocs.lceda.cn/cn/api/guide/invoke-apis)及 Windows 专业版 V4.1.128 的 `doc api --class-name <类名> --method-name <方法名>`。以下省略 `eda.`。板框及规则字段按该版本实测，其他版本未实机验证。
+
+- 版本差异记录　[在线 importChanges](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_document.importchanges.html) 列出 `pcb_Document.importChanges(uuid?: string): Promise<boolean>`。V4.1.128 随附 CLI 文档另列可选第二参数 `force?: boolean`。仅在新副本的空 PCB 上执行 `importChanges(undefined, true)`，导入同板原理图并等待完成。检查 `pcb_Document.save(): Promise<boolean>` 后在新会话重开核对，失败不得重放。
+- `pcb_PrimitiveComponent.getAll(layer?: TPCB_LayersOfComponent, primitiveLock?: boolean): Promise<Array<IPCB_PrimitiveComponent>>`。对每个实例调用 `getState_Designator()`、`getState_SupplierId()`、`getState_Footprint()`、`getState_Pads()`。封装 UUID 比对同一工程的原理图网表，封装名与物料号比对 BOM。另用 [pcb_Net.getNetlist(type?: ESYS_NetlistType): Promise<string>](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_net.getnetlist.html) 传入 `"JLCEDA"` 复核。
+- `pcb_Layer.getAllLayers(): Promise<Array<IPCB_LayerItem>>`、[setTheNumberOfCopperLayers(numberOfLayers: TPCB_NumberOfCopperLayers): Promise<boolean>](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_layer.setthenumberofcopperlayers.html) 和 [getStackup(): Promise<IPCB_Stackup>](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_layer.getstackup.html)。四层样例写入后首次读取仍为两层，重开后按铜层顺序核对。
+- `pcb_MathPolygon.createPolygon(polygon: TPCB_PolygonSourceArray): IPCB_Polygon` 使用 `["R", x, y, width, height, 0, 0]`，起点为左上角，单位 mil。板框层 11 使用 `pcb_PrimitivePolyline.create(net: string, layer: TPCB_LayersOfLine, polygon: IPCB_Polygon, lineWidth?: number, primitiveLock?: boolean): Promise<IPCB_PrimitivePolyline>`。CLI 明示该层不适用单段 Line。通过 `pcb_PrimitivePolyline.getAll(net?: string, layer?: TPCB_LayersOfLine, primitiveLock?: boolean): Promise<Array<IPCB_PrimitivePolyline>>` 和 `getState_Polygon().getSource()` 回读。
+- [pcb_Drc.getCurrentRuleConfiguration(): Promise<Record<string, any> | undefined>](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_drc.getcurrentruleconfiguration.html) 返回当前配置。仅调整以 mm 表示的单一默认走线宽度和 Track 对 Track 间距，传 `config` 给 [overwriteCurrentRuleConfiguration(ruleConfiguration: Record<string, any>): Promise<boolean>](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_drc.overwritecurrentruleconfiguration.html)。确认重开后的实际值。规则写入与 DRC 检查分开。
+
+### PCB 文件格式兼容记录
+
+2026-12-23 核实 Windows 专业版 V4.1.128 本机 `format validate --help`、`doc format --class-name TPreference` 和 `TPrimitive`。格式定义要求 `preferenceConfig` 和 `display`。该版原生 PCB 保存时会省略前者，并输出三条仅含颜色的 PRIMITIVE 记录（DRC、PROHIBITEDREGION、PARTITION，层号 0）。`eda.sys_Environment.getEditorCurrentVersion(onlySemantic?: boolean): string` 读取当前编辑器版本。
+
+先执行 `format validate --file <PCB>`。仅当编辑器版本和 PCB 文档头均为 4.1.128、实际 PCB 标识和诊断位置匹配、仅有上述 4 项 SCHEMA_REQUIRED 且无其他警告时，追加 `--lenient true` 再校验同一文件。该参数对所有缺字段全局生效，须核对两次文件摘要、文档列表、诊断条目及总数，唯一允许的变化是这 4 项从错误转成警告。保留严格报告。不得使用 `--no-schema`。
+
+### PCB 器件几何与移动
+
+2026-12-23 核对在线文档和 Windows V4.1.128 的 `doc api`，在半离线桌面端实测以下调用。坐标为 mil，旋转角为度。
+
+- [PCB_Primitive.getPrimitivesBBox](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_primitive.getprimitivesbbox.html) 为 Beta。调用 `eda.pcb_Primitive.getPrimitivesBBox(primitiveIds: Array<string | IPCB_Primitive>): Promise<IPCB_PrimitiveBBox | undefined>`，每次传单个器件 ID，读取 `minX/minY/maxX/maxY`。无有效外包框时停止。
+- [PCB_PrimitiveComponent.modify](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_primitivecomponent.modify.html) 对应 `eda.pcb_PrimitiveComponent.modify(primitiveId: string | IPCB_PrimitiveComponent, property: IPCB_PrimitiveComponentModifyOptions): Promise<IPCB_PrimitiveComponent | undefined>`。传入器件 ID 与 `{x, y, rotation}`。重新调用 `getAll()` 读取新实例，再核对保存重开结果。
+- 组件实例的 `getState_PrimitiveId(): string`、`getState_Layer(): TPCB_LayersOfComponent`、`getState_PrimitiveLock(): boolean` 标识器件、层和锁定状态。`getState_X(): number`、`getState_Y(): number` 为器件锚点，`getState_Rotation(): number` 为绝对朝向。偏心封装按锚点旋转外包框。顶层标识为 1。
+
+布局预览实验（2026-12-23，Windows V4.1.128）　随附 CLI 核实 `eda.pcb_ManufactureData.getInteractiveBomFile(fileName?: string): Promise<File | undefined>` 与 Beta 接口 `eda.sys_FileSystem.saveFileToFileSystem(uri: string, fileData: File | Blob, fileName?: string): Promise<boolean>`。仅在独立样例上试验。交互 BOM 超过 CLI 返回大小限制，直接输出到临时目录后可显示物料列表，无头浏览器中板图区域为空。脚本以重开后的实测坐标和器件外包框验收布局。
+
+### PCB 逐段写入与回读
+
+2026-12-23 对照[官方参考](https://prodocs.lceda.cn/cn/api/reference/pro-api)和 Windows V4.1.128 的 `doc api` 核实。以下省略 `eda.`。实测半离线模式，坐标和长度单位为 mil。寻路仅在 Python 本地执行。
+
+- `IPCB_PrimitiveComponent.getAllPins(): Promise<Array<IPCB_PrimitiveComponentPad>>` 读取实际器件焊盘。使用 `getState_PadNumber()`、`getState_Net()`、`getState_X()`、`getState_Y()`、`getState_Layer()`、`getState_Pad()`、`getState_Rotation()`、`getState_Hole()`。实测层 1 为顶层，2 为底层，12 为多层。
+- [PCB_PrimitiveLine.create](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_primitiveline.create.html) 使用 `pcb_PrimitiveLine.create(net: string, layer: TPCB_LayersOfLine, startX: number, startY: number, endX: number, endY: number, lineWidth?: number, primitiveLock?: boolean): Promise<IPCB_PrimitiveLine | undefined>`。用 `pcb_PrimitiveLine.getAll()` 读取网络、层、线宽及起止坐标，编辑器可能拆分或合并共线段。
+- `pcb_PrimitiveVia.create(net: string, x: number, y: number, holeDiameter: number, diameter: number, viaType?: EPCB_PrimitiveViaType, designRuleBlindViaName?: string | null, solderMaskExpansion?: IPCB_PrimitiveSolderMaskAndPasteMaskExpansion | null, primitiveLock?: boolean): Promise<IPCB_PrimitiveVia | undefined>`。使用前五个参数创建通孔。`pcb_PrimitiveVia.getAll()` 回读网络、坐标、孔径和外径，实测精度 0.1 mil。
+- `pcb_Document.getRatlines(options?: IPCB_RatlineQueryOptions): Promise<{items: Array<IPCB_Ratline>, nextCursor?: string, hasMore: boolean, total?: number}>` 返回飞线。默认单页 200 条，当前拒绝未完整返回的结果。`pcb_Drc.checkDetailed(options?: IPCB_DrcCheckDetailedOptions): Promise<IPCB_DrcResult>` 传 `{includeGroups:true}`。检查 state、failedItems、totalCount 和 violations。V4.1.93 起提供两接口。违规位置为 mil，明细中的 minDistance 和 clearance 为 10 mil。
+
 ## 自动排版几何
 
 2026-12-22 复核[符号几何接口](https://prodocs.lceda.cn/cn/api/reference/pro-api.lib_symbol.getgeometry.html)并在 V4.1.128 半离线模式实测。排版复用上表两个查库接口。`getGeometry` 自 V4.1.91 提供，读取 `fullBBox.minX/minY/maxX/maxY`，各引脚的 `pinNumber`、`x`、`y` 和 `side` 均相对符号锚点解释。排版只旋转不镜像，画布回读角为 90° 时局部偏移 `(x,y)` 转为 `(-y,x)`。引脚偏移不取整。图框工作区是针对默认 A4 的预留区域，未从 API 自动识别任意图框。

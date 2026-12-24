@@ -668,6 +668,64 @@ class Project:
                     raise ValueError(f"Changed after wiring verification: {name}")
         return files
 
+    def layout_files(self, relative, task, flow):
+        folder = self.file(relative).parent
+        expected = f"pcb-layout-r{self.state['revision']:04d}/wishboard-pcb-layout.json"
+        if not task or task != flow.get("placement") or relative != expected:
+            raise ValueError("Use the current verified PCB layout receipt only for the placement task")
+        data = self.read_layout_receipt(folder, relative, flow)
+        files = {}
+        source = self.root / f"pcb-r{self.state['revision']:04d}"
+        if data["source_checksums"] != load(source / "wishboard-pcb.json")["checksums"]:
+            raise ValueError("PCB layout does not match the initialization receipt")
+        for base, digests in ((source, data["source_checksums"]), (folder, data["checksums"])):
+            for name, sha in digests.items():
+                file = base / name
+                key = self.artifact(file)
+                if file.resolve() != file or not file.is_relative_to(base) or checksum(file) != sha:
+                    raise ValueError(f"PCB layout file changed: {name}")
+                files[key] = sha
+        return files
+
+    def read_layout_receipt(self, folder, relative, flow):
+        data = load(self.file(relative))
+        project, = folder.rglob("*.eprj3")
+        board, = folder.rglob("*.epcb2")
+        required = {project, board, folder / "layout.enet", *folder.rglob("*.esch2")}
+        refs = set(positions(self.read("bom")))
+        if (data["status"] != "pcb_layout_verified" or data["ok"] is not True
+                or data["format"]["ok"] is not True or data["source_format"]["ok"] is not True
+                or data["revision"] != self.state["revision"] or data["receipt"] != relative
+                or data["rules_sha256"] != self.current["task/" + flow["rules"]]["sha256"]
+                or data["path"] != project.relative_to(self.root).as_posix()
+                or set(data["actual_mm"]) != refs or set(data["planned_mm"]) != refs
+                or set(data["checksums"]) != {p.relative_to(folder).as_posix() for p in required}):
+            raise ValueError("Missing or stale PCB layout evidence")
+        return data
+
+    def routing_files(self, relative, task, flow):
+        folder = self.file(relative).parent
+        expected = f"pcb-routed-r{self.state['revision']:04d}/wishboard-pcb-routing.json"
+        if not task or task != flow.get("routing") or relative != expected:
+            raise ValueError("Use the current routing receipt only for the routing task")
+        report = load(self.file(relative))
+        project, = folder.rglob("*.eprj3")
+        board, = folder.rglob("*.epcb2")
+        required = {project, board, folder / "routed.enet", *folder.rglob("*.esch2")}
+        if (report["status"] != "pcb_routing_verified" or report["ok"] is not True
+                or report["revision"] != self.state["revision"] or report["receipt"] != relative
+                or report["layout_sha256"] != self.current["task/" + flow["placement"]]["sha256"]
+                or report["path"] != project.relative_to(self.root).as_posix()
+                or report["format"]["ok"] is not True or report["track_count"] <= 0
+                or report["ratlines"]["total"] or report["ratlines"]["hasMore"] or report["ratlines"]["items"]
+                or report["drc"]["state"] != "passed" or report["drc"]["failedItems"]
+                or report["drc"]["totalCount"] or report["drc"]["violations"]):
+            raise ValueError("Review PCB routing, DRC and connections before registration")
+        digests = {p.relative_to(folder).as_posix(): checksum(p) for p in required}
+        if digests != report["checksums"]:
+            raise ValueError("PCB routing files changed after verification")
+        return {self.artifact(folder / name): sha for name, sha in digests.items()}
+
     def record(self, folder, step, name, task=None):
         if "candidate" in self.current:
             raise ValueError("Resolve the candidate before registering downstream work")
@@ -691,6 +749,9 @@ class Project:
             if step == "pcb" and flow and flow["pcb_check"] not in self.completed():
                 raise ValueError("Record PCB checks first")
         relative = self.artifact(name)
+        directory = Path(relative).parts[0].casefold()
+        if directory.startswith("pcb-r") and directory[5:].isdigit():
+            raise ValueError("PCB initialization copies cannot serve as completed task or board evidence")
         if task and any(relative in e["files"] for e in self.current.values()):
             raise ValueError("Use separate evidence for each completed task")
         path = self.file(relative)
@@ -708,6 +769,10 @@ class Project:
             self.current[step] = self.archive_review(folder, step, data, report)
             return report
         pages = self.initialized_pages(relative) if step == "schematic" else {}
+        if directory.startswith("pcb-layout-r") and directory.removeprefix("pcb-layout-r").isdigit():
+            pages = self.layout_files(relative, task, flow)
+        if directory.startswith("pcb-routed-r") and directory.removeprefix("pcb-routed-r").isdigit():
+            pages = self.routing_files(relative, task, flow)
         if not task:
             if path.suffix.lower() not in {".eprj", ".eprj2", ".eprj3",
                                            ".esch2" if step == "schematic" else ".epcb2"}:
