@@ -2,6 +2,7 @@
   "width_mm": 60,
   "height_mm": 40,
   "copper_layers": 4,
+  "edge_notches_mm": [],
   "track_mm": {
     "min": 0.15,
     "preferred": 0.25,

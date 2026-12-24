@@ -23,6 +23,38 @@ STEPS = ("brief", "plan", "bom", "pinout", "schematic", "pcb")
 STATE = "design-state.json"
 
 
+def validate_drc(report):
+    if (report["state"] not in ("passed", "failed") or report["failedItems"] != 0
+            or not isinstance(report["violations"], list) or report["totalCount"] != len(report["violations"])
+            or (report["state"] == "passed") != (report["totalCount"] == 0)):
+        raise ValueError("Incomplete or inconsistent PCB DRC")
+
+
+def verify_layout_review(data, board=None):
+    review, drc = data["mechanical"], data["layout_drc"]
+    validate_drc(drc)
+    if (review["ok"] is not True or review["issues"] or review["unconnected_count"] != drc["totalCount"]
+            or any(v["errorType"] != "No Connection" for v in drc["violations"])):
+        raise ValueError("Resolve PCB layout mechanical findings before registration")
+    rules = data.get("layout_rules", {})
+    if "recessed" not in rules:
+        if (review["footprint_outlines"] or data["footprint_outlines"]
+                or data.get("joined_path_mil") is not None or review.get("joined_path_mil") is not None):
+            raise ValueError("Unresolved footprint outline")
+        return
+
+    # Load placement helpers only when validating a recessed layout receipt.
+    import pcb_layout
+    import pcb
+    pcb_layout.constraints(rules, board, data["actual_mm"].keys())
+    planned = pcb_layout.joined_outline(board, rules, data["footprint_outlines"])
+    actual = pcb_layout.joined_outline(board, rules, review["footprint_outlines"])
+    if (not pcb.same_outline(data["joined_path_mil"], planned)
+            or not pcb.same_outline(review["joined_path_mil"], actual)
+            or not pcb.same_outline(review["joined_path_mil"], planned)):
+        raise ValueError("Inconsistent recessed outline evidence")
+
+
 def load(path):
     return read_json(path.read_bytes(), path)
 
@@ -689,6 +721,9 @@ class Project:
 
     def read_layout_receipt(self, folder, relative, flow):
         data = load(self.file(relative))
+        if ("mechanical" in data or "layout_drc" in data or "footprint_outlines" in data
+                or "recessed" in data.get("layout_rules", {})):
+            verify_layout_review(data, self.read("task/" + flow["rules"]))
         project, = folder.rglob("*.eprj3")
         board, = folder.rglob("*.epcb2")
         required = {project, board, folder / "layout.enet", *folder.rglob("*.esch2")}

@@ -11,7 +11,7 @@ import shutil
 import sys
 import tempfile
 
-from design_state import Project, checksum, dump, load
+from design_state import Project, checksum, dump, load, validate_drc
 from layout import rectangle
 import pcb
 import pcb_layout as placement
@@ -97,6 +97,7 @@ class Grid:
         self.widths = widths
         self.pads = pads
         self.keepouts = [[v / MIL for v in box] for box in rules.get("keepouts_mm", [])]
+        self.notches = [[v / MIL for v in box] for box in board.get("edge_notches_mm", [])]
         self.copper = []
         self.holes = set()
         self.remaining = set(widths)
@@ -119,6 +120,11 @@ class Grid:
         self.blocked = {1: set(), 2: set()}
         self.no_via = set()
         self.half = self.widths[net] / 2
+        for box in self.notches:
+            for layer in (1, 2):
+                self.block(self.blocked[layer], box, self.half + self.edge + self.step / 2)
+            if self.via:
+                self.block(self.no_via, box, self.radius + self.edge)
         for name, layer, box in self.pads + [("", 12, k) for k in self.keepouts]:
             # Reserve exits at the ends of narrow unconnected leads, then release them.
             if layer == 1 and name in self.remaining:
@@ -318,10 +324,7 @@ def verify_copper(result, planned, step):
 
 def checks(result):
     report, rats = result["report"], result["rats"]
-    if (report["state"] not in ("passed", "failed") or report["failedItems"] != 0
-            or not isinstance(report["violations"], list) or report["totalCount"] != len(report["violations"])
-            or (report["state"] == "passed") != (report["totalCount"] == 0)):
-        raise ValueError("Incomplete or inconsistent PCB DRC")
+    validate_drc(report)
     if (rats["hasMore"] is not False or not isinstance(rats["items"], list)
             or rats["total"] != len(rats["items"])):
         raise ValueError("Incomplete ratline report")
@@ -363,12 +366,22 @@ def run(args):
     exe = probe.find_eda(args.eda)
     groups = [{"page": k, "name": v} for k, v in project.read("erc")["pages"].items()]
 
+    boundary = placement.joined_outline(board, layout["layout_rules"], layout.get("footprint_outlines", []))
+
     def verify(result):
         if result["id"] != layout["pcb_uuid"]:
             raise ValueError("Wrong PCB")
-        pcb.verify_board(result, board, outline, spec, expected, reopened=True)
+        pcb.verify_board(result, board, boundary or outline, spec, expected, reopened=True)
         placement.verify(result["geometry"], layout["actual_mm"], board, layout["layout_rules"])
         return checks(result)
+
+    def read_features(folder, state):
+        board_file, = folder.rglob("*.epcb2")
+        features = placement.footprint_features(board_file, state["geometry"], layout["actual_mm"], expected, board)
+        joined = placement.joined_outline(board, layout["layout_rules"], features[0])
+        if joined and not pcb.same_outline(state["outline"][0], joined):
+            raise ValueError("Recessed footprint and board outline no longer match")
+        return features
 
     with tempfile.TemporaryDirectory(prefix="wishboard-route-") as temp:
         path = verified_copy(source, Path(temp).resolve() / "inspect", layout)
@@ -379,6 +392,11 @@ def run(args):
     verify(snapshot)
     if snapshot["tracks"] or snapshot["vias"]:
         raise ValueError("Use an unrouted PCB layout without existing copper tracks or vias")
+    features = read_features(source.parent, snapshot)
+    review = placement.layout_review(features, snapshot["report"], boundary)
+    if not review["ok"]:
+        return dict(ok=False, status="pcb_layout_review", mechanical=review, pcb_complete=False,
+                    baseline_drc=snapshot["report"], initial_ratlines=snapshot["rats"]["total"])
     routing = plan(board, rules, spec, snapshot["pads"])
     placement.current(project, args.rules, rules)
     result = {"ok": True, "status": "pcb_routing_planned", "revision": revision,
@@ -398,6 +416,8 @@ def run(args):
             raise ValueError("Pad geometry or connectivity changed")
         verify_copper(state, routing, rules["grid_mm"] / MIL)
     output, = target.rglob("*.epcb2")
+    if boundary:
+        read_features(target, reopened)
     fmt = pcb.validate_format(exe, output, args.timeout, reopened["id"], reopened["version"])
     placement.current(project, args.rules, rules)
     export = target / "routed.enet"

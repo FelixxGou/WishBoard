@@ -41,6 +41,18 @@ class RoutingTests(unittest.TestCase):
                 self.assertFalse(3 <= x * 0.1016 <= 4 and 2 <= y * 0.1016 <= 6)
                 self.assertGreater(max(abs(x * 4 - 232), abs(y * 4 - 200)), 21)
 
+    def test_notch_excludes_both_layers_and_via_annulus(self):
+        self.board["edge_notches_mm"] = [[5, 4, 6, 10]]
+        self.rules["via_mm"] = dict(diameter=0.61, hole=0.31)
+        grid = route.Grid(self.board, self.rules, [], {"A": 7})
+        grid.obstacles("A")
+        for layer in (1, 2):
+            self.assertIn((46, 50), grid.blocked[layer])
+            self.assertIn((55, 50), grid.blocked[layer])
+            self.assertNotIn((43, 50), grid.blocked[layer])
+        self.assertIn((43, 50), grid.no_via)
+        self.assertNotIn((41, 50), grid.no_via)
+
     def test_crossing_needs_vias(self):
         self.rows[2:] = [[ref, "1", "B", 224, y, 1, ["RECT", 24, 24], 0, None]
                          for ref, y in (("U1", 20), ("U2", 368))]
@@ -108,6 +120,13 @@ class RoutingTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in local PCB routing")
     def test_desktop_local_routing(self):
+        self.desktop_board([])
+
+    @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in notched PCB routing")
+    def test_desktop_notched_board(self):
+        self.desktop_board([[13, 12, 17, 20]])
+
+    def desktop_board(self, cuts):
         case = fixtures.RevisionTests()
         case.setUp()
         self.addCleanup(case.doCleanups)
@@ -128,11 +147,25 @@ class RoutingTests(unittest.TestCase):
                       "--netlist", folder / "verified.enet")
         case.cli("complete", "TASK-4", case.write("review.json", {"simulated": True}))
         board = dict(self.board, width_mm=30, height_mm=20, copper_layers=2)
+        if cuts:
+            board["edge_notches_mm"] = cuts
         case.cli("complete", "TASK-5", case.write("pcb-rules.json", board))
-        invoke(case, pcb)
+        init = invoke(case, pcb)
         fixed = dict(C17=[6, 6], C18=[24, 6], C19=[6, 14], C20=[24, 14])
-        layout = invoke(case, pcb_layout, "--rules", case.write("layout.json",
-                        dict(edge_mm=1, gap_mm=1, fixed_mm=fixed)))
+        constraints = dict(edge_mm=1, gap_mm=1, fixed_mm=fixed)
+        if cuts:
+            self.assertEqual(init["outline_mil"][2], "L")
+            fixed.pop("C20")
+            constraints["edge_anchors_mm"] = {"C20": dict(edge="right", along=14, inset=6)}
+        layout = invoke(case, pcb_layout, "--rules", case.write("layout.json", constraints))
+        self.assertAlmostEqual(layout["actual_mm"]["C20"]["x"], 24, places=5)
+        self.assertTrue(layout["mechanical"]["ok"])
+        self.assertEqual(layout["mechanical"]["unconnected_count"], 8)
+        original = case.root / layout["path"]
+        saved = original.read_bytes()
+        original.write_bytes(b"changed")
+        case.cli("complete", "TASK-6", layout["receipt"], code=2)
+        original.write_bytes(saved)
         case.cli("complete", "TASK-6", layout["receipt"])
         self.rules["classes"][0]["nets"] = list(spec["nets"])
         flags = ["--rules", str(case.write("routing.json", self.rules))]
@@ -143,6 +176,10 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(report["initial_ratlines"], 4)
         self.assertEqual(report["ratlines"]["total"], 0)
         self.assertEqual(report["drc"]["state"], "passed")
+        if cuts:
+            for net, _, _, p, q in route.edges(report["planned_mil"]["tracks"], 4):
+                for x, y in (p, q):
+                    self.assertFalse(12.6 <= x * 0.1016 <= 17.4 and y * 0.1016 >= 11.6, net)
         with redirect_stderr(StringIO()):
             self.assertEqual(route.main(["--project", str(case.root), *flags]), 2)
         case.cli("complete", "TASK-7", report["path"], code=2)

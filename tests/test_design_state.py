@@ -282,6 +282,8 @@ class RevisionTests(unittest.TestCase):
     def init_cli(self, code=0):
         out = StringIO()
         args = ["--project", str(self.root), "--name", "双页测试", "--page", "电源", "--page", "MCU"]
+        if os.environ.get("WISHBOARD_TEST_EDA") == "1":
+            args.extend(["--timeout", "150"])
         with redirect_stdout(out), redirect_stderr(out):
             self.assertEqual(schematic.main(args), code, out.getvalue())
         return json.loads(out.getvalue())

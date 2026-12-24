@@ -180,7 +180,7 @@ python skills/eda-hardware-design/scripts/design_state.py --project "<项目目�
 
 ## PCB 初始化与同步
 
-按 [PCB 初始化指南](skills/eda-hardware-design/references/pcb.md)准备并复核矩形板框、铜层数、默认走线宽度与走线间距。在已登记原理图检查和规则证据的整板项目中运行。依赖 Python 3.10+、半离线桌面端和系统库。
+按 [PCB 初始化指南](skills/eda-hardware-design/references/pcb.md)准备并复核矩形板框、可选板边矩形开槽、铜层数、默认走线宽度与走线间距。在已登记原理图检查和规则证据的整板项目中运行。依赖 Python 3.10+、半离线桌面端和系统库。
 
 ```shell
 python skills/eda-hardware-design/scripts/pcb.py --check-rules "<规则 JSON 路径>"
@@ -192,6 +192,8 @@ python skills/eda-hardware-design/scripts/pcb.py --project "<项目目录>"
 
 Windows V4.1.128 实测两层和四层矩形板，保存重开后核对 11 个器件、7 个网络和 80 个焊盘，含 37 个 NC。该版本原生保存的文件在严格模式下有 4 个元数据缺字段错误。脚本精确匹配这 4 条记录后用官方兼容模式复验，实测 0 错误、4 警告，严格报告保留在 `format.strict`。其他格式错误仍阻塞布局。
 
+可在规则中填写 `edge_notches_mm`，按已确认的槽口尺寸生成一条闭合板框。槽区会自动用于器件、顶底层铜线和过孔避让。板边相对定位见[布局约束](skills/eda-hardware-design/references/pcb-layout.md)。当前支持四边直角矩形槽。单个沉板连接器可按明确指定的槽口拼接 U 形轮廓，刀具圆角及装配适用性需人工确认。Windows V4.1.128 半离线实测 30 × 20 mm 双层板，上边开槽宽 4 mm、深 8 mm，重开回读 14 段铜线、0 过孔，4 条飞线清零，DRC 通过。多边多槽仅在离线测试覆盖。
+
 ## PCB 元器件自动布局
 
 可以说「将 USB 接口放到指定位置，电源和主控分区，去耦电容靠近主控，避开安装孔」。先按[布局指南](skills/eda-hardware-design/references/pcb-layout.md)核实机械尺寸与方向，准备[布局约束](skills/eda-hardware-design/assets/pcb-layout.template.json)。需要当前初始化副本、Python 3.10+ 和支持封装边界查询的专业版桌面端。
@@ -201,7 +203,7 @@ python skills/eda-hardware-design/scripts/pcb_layout.py --project "<项目目录
 python skills/eda-hardware-design/scripts/pcb_layout.py --project "<项目目录>" --rules "<布局约束路径>"
 ```
 
-Windows V4.1.128 半离线实测 60 × 40 mm 四层板，11 个顶层器件。支持固定锚点、直角旋转、功能分区、矩形禁放区、板边与封装间距、按网络和就近要求选位。保存新副本后重开核对坐标、外包框、80 个焊盘与 7 个网络。人工复核后用返回的 `receipt` 登记布局任务。仅验证几何和连接，接口可用性、丝印、散热、去耦路径和装配仍需复核。
+Windows V4.1.128 半离线实测 60 × 40 mm 四层板，11 个顶层器件。支持固定锚点、按外框边定位、直角旋转、功能分区、矩形禁放区、板边与封装间距、按网络和就近要求选位。保存新副本后重开核对坐标、外包框、80 个焊盘与 7 个网络。预览列出封装自带板框。布局重开后检查 DRC，单列待布线的未连接项。遇到 `pcb_layout_review` 时暂停登记并核对机械图。通过检查并经人工复核后用返回的 `receipt` 登记布局任务。仅验证几何和连接，接口可用性、丝印、散热、去耦路径和装配仍需复核。
 
 ## PCB 本地布线
 
@@ -212,7 +214,7 @@ python skills/eda-hardware-design/scripts/pcb_route.py --project "<项目目录>
 python skills/eda-hardware-design/scripts/pcb_route.py --project "<项目目录>" --rules "<布线规则路径>"
 ```
 
-Windows V4.1.128 半离线实测，四电容双层板从 4 条飞线降至 0，重开后 12 段导线、0 个过孔，DRC 通过。另用[规则示例](skills/eda-hardware-design/assets/pcb-routing.template.json)验证四层板的外层布线。重开回读 136 段铜线和 15 个过孔，36 条飞线归零，保留原有 9 项 J1 焊盘与板框间距问题，脚本返回 1 并拦截登记。两个样例的文件格式均为兼容通过。示例仅验证单端连通性，差分、等长、受控阻抗、铺铜及生产文件交付尚未实现。
+Windows V4.1.128 半离线实测，四电容双层板从 4 条飞线降至 0，重开后 12 段导线、0 个过孔，DRC 通过。STM32 四层样例的 J1 通过 [`recessed` 布局规则](skills/eda-hardware-design/references/pcb-layout.md#沉板连接器)对齐下板边，重开后外框与封装轮廓接合。9 项焊盘间距违规仍会阻塞登记。旧布局也会在布线前返回 1，保留 36 条待布飞线，未写铜。两个样例的文件格式均为兼容通过。示例仅验证单端连通性，差分、等长、受控阻抗、铺铜及生产文件交付尚未实现。
 
 ## EDA 探测
 

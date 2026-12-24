@@ -122,6 +122,41 @@ class PcbTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stack"):
             self.verify()
 
+    def test_four_edges_and_multiple_notches(self):
+        cuts = [[20, 0, 23, 4], [56, 8, 60, 14], [4, 0, 10, 3],
+                [20, 36, 24, 40], [0, 8, 4, 14]]
+        outline = pcb.validate_rules(dict(self.rules, edge_notches_mm=cuts))
+        self.assertEqual(outline, pcb.validate_rules(dict(self.rules, edge_notches_mm=cuts[::-1])))
+        self.assertEqual(outline[2], "L")
+        coords = [round(x * 0.0254, 5) for x in outline[:2] + outline[3:]]
+        points = list(zip(coords[::2], coords[1::2]))
+        self.assertEqual(points[0], points[-1])
+        self.assertEqual(len(points), 25)
+        area = 0
+        for (x, y), (u, v) in zip(points, points[1:]):
+            self.assertNotEqual(x == u, y == v)
+            area += (x * v - y * u) / 2
+        self.assertEqual(area, 60 * 40 - 12 - 24 - 18 - 16 - 24)
+
+    def test_notched_readback(self):
+        path = pcb.validate_rules(dict(self.rules, edge_notches_mm=[[10, 36, 18, 40]]))
+        coords = path[:2] + path[3:-2]
+        pairs = list(zip(coords[::2], coords[1::2]))
+        for order in (pairs[::-1], pairs[3:] + pairs[:3]):
+            actual = [*order[0], "L", *(v for xy in order[1:] for v in xy), *order[0]]
+            self.assertTrue(pcb.same_outline(actual, path))
+            for i in (2, 5, -1):
+                changed = actual.copy()
+                changed[i] = "ARC" if i == 2 else actual[i] + 0.001
+                self.assertFalse(pcb.same_outline(changed, path))
+
+    def test_notches_must_be_separate_and_on_one_edge(self):
+        for cuts in (None, [[1, 1, 5, 5]], [[0, 0, 4, 4]], [[0, 2, 60, 3]],
+                     [[0, 1, 4, 5], [4, 0, 8, 3]], [[0, 2, 5, 8], [1, 0, 4, 5]],
+                     [[0, 2, 1e-7, 4]], [[0, False, 1, 2]], [[0, 2, 2, 41]]):
+            with self.subTest(cuts=cuts), self.assertRaises(ValueError):
+                pcb.validate_rules(dict(self.rules, edge_notches_mm=cuts))
+
     def test_wrong_outline_and_gap(self):
         self.data["outline"][0][3] += 1
         with self.assertRaisesRegex(ValueError, "outline"):
@@ -156,6 +191,15 @@ class PcbTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in PCB synchronization")
     def test_desktop_pcb(self):
+        self.desktop_pcb(recessed=False)
+
+    @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in recessed USB connector")
+    def test_desktop_recessed(self):
+        # Match the test library outline exactly. These are not fabrication dimensions.
+        self.rules["edge_notches_mm"] = [[6.100338, 0, 13.900678, 4.40182]]
+        self.desktop_pcb(recessed=True)
+
+    def desktop_pcb(self, recessed):
         case = fixtures.RevisionTests()
         case.setUp()
         self.addCleanup(case.doCleanups)
@@ -196,12 +240,39 @@ class PcbTests(unittest.TestCase):
         self.assertNotIn("TASK-6", case.cli("status")["completed"])
         with redirect_stderr(StringIO()):
             self.assertEqual(pcb.main(["--project", str(case.root)]), 2)
-        flags = ["--rules", fixtures.SCRIPTS.parent / "assets/pcb-layout.template.json"]
+        layout_rules = pcb.load(fixtures.SCRIPTS.parent / "assets/pcb-layout.template.json")
+        if recessed:
+            del layout_rules["fixed_mm"]["J1"]
+            layout_rules["recessed"] = dict(ref="J1", notch_index=0, max_overhang_mm=1)
+        flags = ["--rules", case.write("layout.json", layout_rules)]
         preview = invoke(case, pcb_layout, *flags, "--plan-only")
         self.assertFalse(list(case.root.glob("pcb-layout-r*")))
-        layout = invoke(case, pcb_layout, *flags)
+        self.assertEqual([item["ref"] for item in preview["footprint_outlines"]], ["J1"])
+        output = StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            status = pcb_layout.main(["--project", str(case.root), *map(str, flags)])
+        self.assertEqual(status, 1, output.getvalue()[:800])
+        layout = json.loads(output.getvalue())
         self.assertEqual(preview["planned_mm"], layout["planned_mm"])
-        self.assertEqual(layout["status"], "pcb_layout_verified")
+        self.assertEqual(layout["status"], "pcb_layout_review")
+        review = layout["mechanical"]
+        self.assertFalse(review["ok"])
+        self.assertFalse(review["footprint_outlines"][0]["closed"])
+        if recessed:
+            profile = review["footprint_outlines"][0]["edge_profile"]
+            self.assertEqual(profile["offset_mm"], 0)
+            self.assertAlmostEqual(layout["actual_mm"]["J1"]["y"], 3.301238, places=5)
+            self.assertLess(layout["actual_mm"]["J1"]["bounds"][1], 0)
+            self.assertTrue(pcb.same_outline(review["joined_path_mil"], preview["joined_path_mil"]))
+        else:
+            self.assertIsNone(review["joined_path_mil"])
+        self.assertEqual(review["unconnected_count"], 43)
+        self.assertEqual(len(review["issues"]), 9)
+        self.assertEqual({i["pads"][0] for i in review["issues"]},
+                         {f"J1.{n}" for n in (1, 2, 3, 4, 5, 7, 8, 10, 11)})
+        for issue in review["issues"]:
+            self.assertEqual(issue["outlines"], ["J1"])
+            self.assertLess(issue["actual_mm"], issue["required_mm"])
         self.assertEqual(len(layout["actual_mm"]), 11)
         self.assertEqual(layout["actual_mm"]["C2"]["rotation"], 90)
         self.assertAlmostEqual(layout["actual_mm"]["J1"]["x"], 10, places=5)
@@ -215,7 +286,5 @@ class PcbTests(unittest.TestCase):
             invoke_eda.assert_not_called()
         case.cli("complete", "TASK-6", layout["receipt"], code=2)
         (folder / "pcb.enet").write_bytes(netlist)
-        case.cli("complete", "TASK-6", layout["receipt"])
-        self.assertIn("TASK-6", case.cli("status")["completed"])
-        (case.root / layout["path"]).write_text("changed", encoding="utf-8")
-        self.assertIn("modified artifact", case.cli("status", code=2)["error"])
+        case.cli("complete", "TASK-6", layout["receipt"], code=2)
+        self.assertNotIn("TASK-6", case.cli("status")["completed"])

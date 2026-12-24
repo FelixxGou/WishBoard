@@ -99,7 +99,9 @@
 - 版本差异记录　[在线 importChanges](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_document.importchanges.html) 列出 `pcb_Document.importChanges(uuid?: string): Promise<boolean>`。V4.1.128 随附 CLI 文档另列可选第二参数 `force?: boolean`。仅在新副本的空 PCB 上执行 `importChanges(undefined, true)`，导入同板原理图并等待完成。检查 `pcb_Document.save(): Promise<boolean>` 后在新会话重开核对，失败不得重放。
 - `pcb_PrimitiveComponent.getAll(layer?: TPCB_LayersOfComponent, primitiveLock?: boolean): Promise<Array<IPCB_PrimitiveComponent>>`。对每个实例调用 `getState_Designator()`、`getState_SupplierId()`、`getState_Footprint()`、`getState_Pads()`。封装 UUID 比对同一工程的原理图网表，封装名与物料号比对 BOM。另用 [pcb_Net.getNetlist(type?: ESYS_NetlistType): Promise<string>](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_net.getnetlist.html) 传入 `"JLCEDA"` 复核。
 - `pcb_Layer.getAllLayers(): Promise<Array<IPCB_LayerItem>>`、[setTheNumberOfCopperLayers(numberOfLayers: TPCB_NumberOfCopperLayers): Promise<boolean>](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_layer.setthenumberofcopperlayers.html) 和 [getStackup(): Promise<IPCB_Stackup>](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_layer.getstackup.html)。四层样例写入后首次读取仍为两层，重开后按铜层顺序核对。
-- `pcb_MathPolygon.createPolygon(polygon: TPCB_PolygonSourceArray): IPCB_Polygon` 使用 `["R", x, y, width, height, 0, 0]`，起点为左上角，单位 mil。板框层 11 使用 `pcb_PrimitivePolyline.create(net: string, layer: TPCB_LayersOfLine, polygon: IPCB_Polygon, lineWidth?: number, primitiveLock?: boolean): Promise<IPCB_PrimitivePolyline>`。CLI 明示该层不适用单段 Line。通过 `pcb_PrimitivePolyline.getAll(net?: string, layer?: TPCB_LayersOfLine, primitiveLock?: boolean): Promise<Array<IPCB_PrimitivePolyline>>` 和 `getState_Polygon().getSource()` 回读。
+2026-12-24 对照[官方多边形接口](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_mathpolygon.createpolygon.html)及 Windows V4.1.128 的 `doc api`。开槽板框用 `[x0, y0, "L", x1, y1, …, x0, y0]` 显式闭合，不支持 Z。该客户端可能在保存时反转路径方向。官方网页允许返回 undefined，客户端文档的返回类型仅列 IPCB_Polygon，备注也提及无效输入返回 undefined。写入前检查返回值。
+
+- `pcb_MathPolygon.createPolygon(polygon: TPCB_PolygonSourceArray): IPCB_Polygon | undefined` 使用 `["R", x, y, width, height, 0, 0]`，起点为左上角，单位 mil。板框层 11 使用 `pcb_PrimitivePolyline.create(net: string, layer: TPCB_LayersOfLine, polygon: IPCB_Polygon, lineWidth?: number, primitiveLock?: boolean): Promise<IPCB_PrimitivePolyline>`。CLI 明示该层不适用单段 Line。通过 `pcb_PrimitivePolyline.getAll(net?: string, layer?: TPCB_LayersOfLine, primitiveLock?: boolean): Promise<Array<IPCB_PrimitivePolyline>>` 和 `getState_Polygon().getSource()` 回读。
 - [pcb_Drc.getCurrentRuleConfiguration(): Promise<Record<string, any> | undefined>](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_drc.getcurrentruleconfiguration.html) 返回当前配置。仅调整以 mm 表示的单一默认走线宽度和 Track 对 Track 间距，传 `config` 给 [overwriteCurrentRuleConfiguration(ruleConfiguration: Record<string, any>): Promise<boolean>](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_drc.overwritecurrentruleconfiguration.html)。确认重开后的实际值。规则写入与 DRC 检查分开。
 
 ### PCB 文件格式兼容记录
@@ -117,6 +119,10 @@
 - 组件实例的 `getState_PrimitiveId(): string`、`getState_Layer(): TPCB_LayersOfComponent`、`getState_PrimitiveLock(): boolean` 标识器件、层和锁定状态。`getState_X(): number`、`getState_Y(): number` 为器件锚点，`getState_Rotation(): number` 为绝对朝向。偏心封装按锚点旋转外包框。顶层标识为 1。
 
 布局预览实验（2026-12-23，Windows V4.1.128）　随附 CLI 核实 `eda.pcb_ManufactureData.getInteractiveBomFile(fileName?: string): Promise<File | undefined>` 与 Beta 接口 `eda.sys_FileSystem.saveFileToFileSystem(uri: string, fileData: File | Blob, fileName?: string): Promise<boolean>`。仅在独立样例上试验。交互 BOM 超过 CLI 返回大小限制，直接输出到临时目录后可显示物料列表，无头浏览器中板图区域为空。脚本以重开后的实测坐标和器件外包框验收布局。
+
+2026-12-24 在 Windows V4.1.128 用 `doc api` 复核下节的 `pcb_Drc.checkDetailed`（V4.1.93 起，beta）。布局重开也传 `{includeGroups:true}`。检查失败或明细数量不符时停止。V4.1.128 样例中，封装内图元的 DRC 对象 ID 为器件实例 ID 与嵌入封装图元 ID 拼接值。按 `.epcb2` 中的 FOOTPRINT 文档 UUID 匹配，板框层为 11。该映射为样例实测，未匹配的违规保留原始记录并阻塞。其他版本未实机验证。
+
+2026-12-24 对照[修改折线的官方参考](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_primitivepolyline.modify.html)和 Windows V4.1.128 的 `doc api` 核实 `eda.pcb_PrimitivePolyline.modify(primitiveId: string | IPCB_PrimitivePolyline, property: IPCB_PrimitivePolylineModifyOptions): Promise<IPCB_PrimitivePolyline | undefined>`。该版本标为 beta，客户端返回类型仅列折线实例，按官方网页同时检查空值和异常。实测传入单个外框实例与 `{polygon, primitiveLock:true}`，保留封装图元。保存重开后重新调用 `getAll` 及 `getState_Polygon().getSource()` 核对外框路径，独立检查嵌入封装与 DRC。
 
 ### PCB 逐段写入与回读
 

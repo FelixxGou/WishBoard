@@ -11,14 +11,58 @@ import sys
 import tempfile
 
 from design_state import Project, checksum, dump, load
+from layout import rectangle
 import netlist_check
 import place
 import probe
 from requirements_check import check_fields, read_json
 
 
+def perimeter_mm(rules):
+    """Walk the four sides counterclockwise, replacing each opening with three segments."""
+    w, h = rules["width_mm"], rules["height_mm"]
+    cuts = rules.get("edge_notches_mm", [])
+    if not isinstance(cuts, list):
+        raise ValueError("edge_notches_mm must be an array of rectangles")
+    sides = [[], [], [], []]
+    seen = []
+    # Keep distinct vertices separated after desktop rounding to 0.0001 mil.
+    tolerance = 0.00001
+    for cut in cuts:
+        l, b, r, t = rectangle(cut, (0, 0, w, h))
+        edges = (b == 0, r == w, t == h, l == 0)
+        if sum(edges) != 1:
+            raise ValueError(f"Notch must touch exactly one board edge: {cut}")
+        if any(0 < gap < tolerance for gap in (l, b, w - r, h - t, r - l, t - b)):
+            raise ValueError(f"Notch below coordinate precision: {cut}")
+        if any(max(x1 - r, l - x2, y1 - t, b - y2) < tolerance for x1, y1, x2, y2 in seen):
+            raise ValueError(f"Overlapping or touching edge notches: {cut}")
+        seen.append(cut)
+        side = edges.index(True)
+        corners = [(l, b), (l, t), (r, t), (r, b)]
+        start = (-side) % 4
+        order = (l, b, -r, -t)[side]
+        sides[side].append((order, corners[start:] + corners[:start]))
+
+    path = [(0, 0)]
+    for openings, end in zip(sides, [(w, 0), (w, h), (0, h), (0, 0)]):
+        for _, points in sorted(openings):
+            path.extend(points)
+        path.append(end)
+    return path
+
+
+def board_outline(rules):
+    points = perimeter_mm(rules)
+    if len(points) == 5:
+        w, h = rules["width_mm"] / 0.0254, rules["height_mm"] / 0.0254
+        return ["R", 0, h, w, h, 0, 0]
+    return [0, 0, "L", *(v / 0.0254 for point in points[1:] for v in point)]
+
+
 def validate_rules(rules):
-    check_fields(rules, {"width_mm", "height_mm", "copper_layers", "track_mm", "track_gap_mm"}, "rules")
+    check_fields(rules, {"width_mm", "height_mm", "copper_layers", "track_mm", "track_gap_mm"},
+                 "rules", {"edge_notches_mm"})
     track = rules["track_mm"]
     check_fields(track, {"min", "preferred", "max"}, "track_mm")
     if type(rules["copper_layers"]) is not int or rules["copper_layers"] not in (2, 4):
@@ -33,8 +77,7 @@ def validate_rules(rules):
         raise ValueError("Require min <= preferred <= max for track_mm")
     if min(rules["width_mm"], rules["height_mm"]) <= max(track["preferred"], rules["track_gap_mm"]):
         raise ValueError("Board dimensions must exceed track width and gap")
-    w, h = rules["width_mm"] / 0.0254, rules["height_mm"] / 0.0254
-    return ["R", 0, h, w, h, 0, 0]
+    return board_outline(rules)
 
 
 def preflight(project, *, routing=False):
@@ -125,8 +168,8 @@ if (write) {
     if ((await layers.getAllLayers()).filter(l => l.type === "SIGNAL").length !== rules.copper_layers
         && !await layers.setTheNumberOfCopperLayers(rules.copper_layers))
         throw new Error("PCB layer setup failed");
-    const polygon = eda.pcb_MathPolygon.createPolygon(["R", 0, rules.height_mm/0.0254,
-        rules.width_mm/0.0254, rules.height_mm/0.0254, 0, 0]);
+    const polygon = eda.pcb_MathPolygon.createPolygon(boardPath);
+    if (!polygon) throw new Error("Invalid board outline");
     if (!await lines.create("", outlineLayer, polygon, 4, true))
         throw new Error("Could not create board outline");
     const {config, width, gap} = await settings();
@@ -157,6 +200,41 @@ return {id, version:eda.sys_Environment.getEditorCurrentVersion(), items, outlin
 SYNC = OPEN_BOARD + IMPORT + READ_BOARD
 
 
+def same_outline(actual, expected):
+    if not isinstance(actual, list) or len(actual) != len(expected):
+        return False
+
+    def close(a, b):
+        return place.number(a) and abs(a - b) <= 0.0001
+
+    if expected[0] == "R":
+        return actual[0] == "R" and all(close(a, b) for a, b in zip(actual[1:], expected[1:]))
+    if expected[:2] != expected[-2:]:
+        # The other part of a joined outline belongs to the recessed footprint.
+        if actual[2] != "L" or actual[:2] == actual[-2:]:
+            return False
+        coords = actual[:2] + actual[3:]
+        planned = expected[:2] + expected[3:]
+        reverse = [v for i in range(len(coords) - 2, -1, -2) for v in coords[i:i + 2]]
+        return any(all(close(a, b) for a, b in zip(order, planned)) for order in (coords, reverse))
+    if actual[2] != "L" or actual[:2] != actual[-2:]:
+        return False
+    # The editor can reverse the winding or change the starting corner on save.
+    def vertices(path):
+        coordinates = path[:2] + path[3:-2]
+        return list(zip(coordinates[::2], coordinates[1::2]))
+
+    read, planned = vertices(actual), vertices(expected)
+    for index, (x, y) in enumerate(read):
+        if not (close(x, 0) and close(y, 0)):
+            continue
+        aligned = read[index:] + read[:index]
+        for sequence in (aligned, [aligned[0]] + aligned[:0:-1]):
+            if all(close(a, u) and close(b, v) for (a, b), (u, v) in zip(sequence, planned)):
+                return True
+    return False
+
+
 def verify_board(result, rules, outline, spec, expected, *, reopened):
     # The editor can return the old stack immediately after changing layer count.
     if reopened:
@@ -164,9 +242,8 @@ def verify_board(result, rules, outline, spec, expected, *, reopened):
         if ids != ([1, 2] if rules["copper_layers"] == 2 else [1, 15, 16, 2]):
             raise ValueError(f"Unexpected copper stack after reopening: {ids}")
     polygons = result["outline"]
-    if (len(polygons) != 1 or len(polygons[0]) != len(outline) or polygons[0][0] != "R"
-            or any(abs(a - b) > 0.0001 for a, b in zip(polygons[0][1:], outline[1:]))):
-        raise ValueError(f"PCB outline differs from the specified rectangle: {polygons}")
+    if len(polygons) != 1 or not same_outline(polygons[0], outline):
+        raise ValueError(f"PCB outline differs from the specified boundary: {polygons}")
     width = result["width"]
     actual = [width["minValue"], width["defaultValue"], width["maxValue"], result["gap"]]
     limits = rules["track_mm"]
@@ -312,7 +389,8 @@ def initialize(project, folder, source, rules, outline, spec, expected, digest, 
                *, recheck=False):
     path = folder / source.name
     groups = [{"page": k, "name": v} for k, v in project.read("erc")["pages"].items()]
-    code = f"const rules = {json.dumps(rules, allow_nan=False)};\n" + place.CANVAS_CODE + SYNC
+    code = (f"const rules = {json.dumps(rules, allow_nan=False)};\n"
+            f"const boardPath = {json.dumps(outline, allow_nan=False)};\n" + place.CANVAS_CODE + SYNC)
     if recheck:
         reopened, original = recheck_copy(project, path, digest, exe, timeout, groups, code)
     else:
@@ -380,7 +458,7 @@ def main(argv=None):
         target = project.root / f"pcb-r{project.state['revision']:04d}"
         if args.plan_only:
             print(json.dumps({"ok": True, "status": "pcb_planned", "rules": inputs[1],
-                              "components": len(inputs[4]), "directory": target.name}))
+                              "outline_mil": inputs[2], "components": len(inputs[4]), "directory": target.name}))
             return 0
         exe = probe.find_eda(args.eda)
         if not args.recheck:
