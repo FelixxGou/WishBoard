@@ -1,0 +1,19 @@
+{
+  "grid_mm": 0.1016,
+  "clearance_mm": 0.17,
+  "edge_mm": 0.4,
+  "via_mm": {"diameter": 0.61, "hole": 0.31},
+  "classes": [
+    {"name": "pair", "nets": ["N0", "N1"], "width_mm": 0.18},
+    {"name": "other", "nets": ["LINK", "RETURN"], "width_mm": 0.18}
+  ],
+  "differential_pairs": [
+    {
+      "nets": ["N0", "N1"],
+      "layer_id": 2,
+      "gap_mm": 0.328,
+      "max_skew_mm": 0,
+      "min_coupled_mm": 6
+    }
+  ]
+}

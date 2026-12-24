@@ -2,6 +2,7 @@
 """Inspect the desktop EDA version and optionally list a project's pages."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -103,8 +104,39 @@ return { version, project: { name: project.friendlyName || project.name, uuid: p
 """
 
 
+READY_CODE = """
+const {expected, budget} = __CLI__.args;
+const end = Date.now() + budget;
+const api = eda.dmt_Project;
+do {
+    let info;
+    try {
+        info = await api.getCurrentProjectInfo();
+    } catch (e) {
+        if (!/DOCUMENT_NOT_READY|boardsArr/.test(String(e.code) + " " + e.message)) throw e;
+    }
+    if (info?.uuid && info.uuid !== expected) throw new Error("Unexpected active project");
+    if (info?.uuid === expected && Array.isArray(info.data) && info.data.length) {
+        if (await api.waitForReady(expected, Math.max(1, end - Date.now())))
+            return expected;
+        break;
+    }
+    await new Promise(resolve => setTimeout(resolve, 200));
+} while (Date.now() < end);
+return null;
+"""
+
+
 class ProbeError(Exception):
     """A user-facing probe failure."""
+
+
+class CliTimeout(ProbeError):
+    """The client stopped waiting. The renderer may still be executing."""
+
+
+class ReadinessTimeout(ProbeError):
+    """Only the read-only preflight was dispatched."""
 
 
 def run_cli(executable, command, timeout):
@@ -124,7 +156,7 @@ def run_cli(executable, command, timeout):
             stderr.seek(0)
             diagnostics = stderr.read(1000).decode("utf-8-sig", errors="replace").strip()
     except subprocess.TimeoutExpired as exc:
-        raise ProbeError(f"EDA CLI {operation} timed out after {timeout} seconds.") from exc
+        raise CliTimeout(f"EDA CLI {operation} timed out after {timeout} seconds.") from exc
     except OSError as exc:
         raise ProbeError(f"Could not run EDA CLI {operation}: {exc}") from exc
 
@@ -139,6 +171,8 @@ def run_cli(executable, command, timeout):
         error = payload.get("error")
         if isinstance(error, dict):
             detail = " ".join(str(error[key]) for key in ("code", "message") if error.get(key))
+            if error.get("code") == "REQUEST_TIMEOUT":
+                raise CliTimeout(f"EDA CLI {operation} failed: {detail}")
         else:
             detail = error
         raise ProbeError(f"EDA CLI {operation} failed: {detail or diagnostics or process.returncode}")
@@ -157,7 +191,8 @@ def find_eda(eda):
     return executable
 
 
-def invoke_headless(executable, code, parameters, timeout, project_path=None):
+@contextmanager
+def headless_session(executable, project_path, timeout):
     open_command = ["open", "--headless", "true"]
     if project_path:
         open_command.extend(["--path", project_path])
@@ -168,13 +203,7 @@ def invoke_headless(executable, code, parameters, timeout, project_path=None):
 
     failure = None
     try:
-        source = ["--code-file", str(code)] if isinstance(code, Path) else ["--code", code]
-        return run_cli(
-            executable,
-            ["invoke", "--session", session_id, *source,
-             "--args", json.dumps(parameters), "--timeout", str((timeout + 5) * 1000)],
-            timeout + 10,
-        )
+        yield session_id
     except ProbeError as exc:
         failure = exc
         raise
@@ -185,6 +214,48 @@ def invoke_headless(executable, code, parameters, timeout, project_path=None):
             detail = f"Could not close EDA session {session_id}: {exc}"
             message = f"{failure} {detail}" if failure else detail
             raise ProbeError(message) from exc
+
+
+def invoke_session(executable, session_id, code, parameters, timeout):
+    source = ["--code-file", str(code)] if isinstance(code, Path) else ["--code", code]
+    return run_cli(
+        executable,
+        ["invoke", "--session", session_id, *source,
+         "--args", json.dumps(parameters), "--timeout", str((timeout + 5) * 1000)],
+        timeout + 10,
+    )
+
+
+def invoke_headless(executable, code, parameters, timeout, project_path=None):
+    writing = parameters.get("write") is True
+    expected = parameters.get("projectId") or parameters.get("localUuid")
+    if writing and (not project_path or not isinstance(expected, str) or not expected):
+        raise ProbeError("Writing requires a project path and expected project ID")
+    for attempt in (1, 2):
+        try:
+            with headless_session(executable, project_path, timeout) as session_id:
+                if writing:
+                    budget = min(timeout, 30)
+                    try:
+                        ready = invoke_session(executable, session_id, READY_CODE,
+                                               {"expected": expected, "budget": budget * 1000}, budget)
+                    except CliTimeout as exc:
+                        raise ReadinessTimeout(f"Project readiness timed out: {exc}") from exc
+                    if ready is None:
+                        raise ReadinessTimeout("Project tree did not become ready")
+                    if ready != expected:
+                        raise ProbeError("Unexpected readiness response. Write not sent.")
+                try:
+                    return invoke_session(executable, session_id, code, parameters, timeout)
+                except CliTimeout as exc:
+                    stage = ("Write dispatched. Outcome unknown. Inspect the copy and do not replay"
+                             if writing else "Read-only invocation timed out")
+                    raise ProbeError(f"{stage}: {exc}") from exc
+        except ReadinessTimeout as exc:
+            # A failed close replaces this exception with ProbeError, preventing a second open.
+            if attempt == 2:
+                raise ProbeError(f"{exc} after two sessions. Write not sent.") from exc
+            time.sleep(1)
 
 
 def project_uuid(project):

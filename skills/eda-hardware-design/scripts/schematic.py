@@ -116,7 +116,8 @@ def initialize(exe, path, names, timeout):
     # The folder is reserved by main. Never use this seed on an existing project.
     with path.open("x", encoding="utf-8") as seed:
         seed.write("{}")
-    params = {"localUuid": probe.project_uuid(path), "names": names, "readyTimeout": timeout * 1000}
+    params = {"localUuid": probe.project_uuid(path), "names": names, "readyTimeout": timeout * 1000,
+              "write": True}
     created = probe.invoke_headless(exe, INIT_CODE, params, timeout, path.as_posix())
     result = probe.require_schematic(exe, path, timeout)
     verify_pages(result, path, names, created)

@@ -14,6 +14,7 @@ from test_complex_schematic import prepare_complex, invoke
 import erc
 import pcb
 import pcb_layout
+import pcb_route
 import wire
 
 
@@ -85,6 +86,70 @@ class FormatTests(unittest.TestCase):
         self.assertFalse(self.check(calls=2)["ok"])
 
 
+class StackupTests(unittest.TestCase):
+    def setUp(self):
+        self.rules = pcb.load(fixtures.SCRIPTS.parent / "assets/pcb-impedance.template.json")
+        self.physical = self.rules["physical_stack"]
+        self.nets = {"GND", "CLK", "D_P", "D_N"}
+
+    def test_microstrip_examples(self):
+        pcb.validate_rules(self.rules)
+        plan = pcb.physical_plan(self.rules, self.nets)["physical_plan"]
+        self.assertFalse(plan["fabrication_verified"])
+        self.assertAlmostEqual(plan["calculated_mm"], 1.6)
+        single, pair = plan["microstrip_estimates"]
+        self.assertEqual((single["width_mm"], single["estimated_ohm"]), (0.301, 50.0172))
+        self.assertEqual((pair["width_mm"], pair["estimated_ohm"]), (0.266, 90.0747))
+        target = self.rules["impedance"][1]
+        target.pop("gap_mm")
+        target["width_mm"] = pair["width_mm"]
+        solved = pcb.physical_plan(self.rules)["physical_plan"]["microstrip_estimates"][1]
+        self.assertEqual(solved["gap_mm"], 0.199)
+        self.assertAlmostEqual(solved["estimated_ohm"], 90, delta=0.1)
+
+    def test_invalid_stackup(self):
+        for bad in (dict(source=" "), dict(thickness_mm=2), dict(tolerance_mm=False),
+                    dict(copper_mm=[0.035]), dict(dielectrics=[]),
+                    dict(dielectrics=[dict(thickness_mm=0.18, er=1)] * 3)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                pcb.validate_rules(dict(self.rules, physical_stack=dict(self.physical, **bad)))
+        del self.rules["physical_stack"]
+        with self.assertRaisesRegex(ValueError, "physical_stack"):
+            pcb.validate_rules(self.rules)
+
+    def test_invalid_signal_constraints(self):
+        pair = self.rules["impedance"][1]
+        for bad in (dict(reference_id=15), dict(layer_id=15), dict(layer_id=True),
+                    dict(nets=["X", "CLK"]), dict(nets=["GND", "D_N"]), dict(nets=["CLK", "D_N"]),
+                    dict(gap_mm=0.01), dict(width_mm=0.09), dict(width_mm=0.4),
+                    dict(target_ohm=200), dict(tolerance_pct=100)):
+            self.rules["impedance"][1] = dict(pair, **bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                pcb.physical_plan(self.rules, self.nets)
+
+    def test_compare_editor_stack(self):
+        layers = []
+        for i, thickness in enumerate(self.physical["copper_mm"]):
+            layers.append(dict(kind="copper", thickness=thickness / 0.0254))
+            if i < 3:
+                gap = self.physical["dielectrics"][i]
+                layers.append(dict(kind="dielectric", thickness=gap["thickness_mm"] / 0.0254,
+                                   permittivity=gap["er"]))
+        actual = dict(unit="mil", layers=[dict(kind="other"), *layers], totalThickness=99)
+        self.assertEqual(pcb.physical_differences(self.rules, actual), [])
+        layers[1]["permittivity"] = 4.8
+        layers[4]["thickness"] = 2
+        differences = pcb.physical_differences(self.rules, actual)
+        self.assertEqual([(d["kind"], d["index"], d["field"]) for d in differences],
+                         [("dielectric", 1, "er"), ("copper", 3, "thickness_mm")])
+        with self.assertRaisesRegex(ValueError, "unit"):
+            pcb.physical_differences(self.rules, dict(actual, unit="unknown"))
+
+    def test_no_ordinary_routing_for_controlled_nets(self):
+        with self.assertRaisesRegex(ValueError, "Controlled impedance"):
+            pcb_route.settings({}, self.rules, self.nets)
+
+
 class PcbTests(unittest.TestCase):
     def setUp(self):
         self.rules = pcb.load(fixtures.SCRIPTS.parent / "assets/pcb-rules.template.json")
@@ -121,6 +186,42 @@ class PcbTests(unittest.TestCase):
         self.verify(reopened=False)
         with self.assertRaisesRegex(ValueError, "stack"):
             self.verify()
+
+    def test_inner_plane_plan_and_net_validation(self):
+        self.assertEqual([row["role"] for row in pcb.stack_plan(self.rules)],
+                         ["signal", "unassigned", "unassigned", "signal"])
+        rules = dict(self.rules, inner_planes={"ground_net": "GND", "power_net": "3V3"})
+        pcb.validate_rules(rules)
+        self.assertEqual(pcb.stack_plan(rules, {"GND", "3V3"})[1:3], [
+            {"layer_id": 15, "role": "ground_reference", "net": "GND"},
+            {"layer_id": 16, "role": "power_plane", "net": "3V3"},
+        ])
+        with self.assertRaisesRegex(ValueError, "Unknown inner plane nets"):
+            pcb.stack_plan(rules, {"GND"})
+        for invalid in (dict(rules, copper_layers=2), dict(rules, inner_planes=None),
+                        dict(rules, inner_planes={"ground_net": "GND", "power_net": "GND"})):
+            with self.subTest(rules=invalid), self.assertRaises(ValueError):
+                pcb.validate_rules(invalid)
+
+    def test_even_layer_counts_and_explicit_roles(self):
+        for n in range(2, 33, 2):
+            rules = dict(self.rules, copper_layers=n)
+            pcb.validate_rules(rules)
+            self.assertEqual([p["layer_id"] for p in pcb.stack_plan(rules)], [1, *range(15, n + 13), 2])
+        for n in (True, 0, 6.0, 7, 34):
+            with self.assertRaises(ValueError):
+                pcb.validate_rules(dict(self.rules, copper_layers=n))
+        ground = dict(role="ground_reference", net="GND")
+        signal = dict(role="signal")
+        layers = [ground, signal, signal, ground]
+        rules = dict(self.rules, copper_layers=6, inner_layers=layers)
+        self.assertEqual(pcb.stack_plan(rules, {"GND"})[-2]["net"], "GND")
+        for invalid in (layers[:3], None, [ground, signal, signal, dict(role="power_plane", net="GND")],
+                        [ground, signal, signal, dict(role="signal", net="GND")]):
+            with self.assertRaises(ValueError):
+                pcb.validate_rules(dict(rules, inner_layers=invalid))
+        with self.assertRaisesRegex(ValueError, "Unknown inner"):
+            pcb.stack_plan(rules, {"VCC"})
 
     def test_four_edges_and_multiple_notches(self):
         cuts = [[20, 0, 23, 4], [56, 8, 60, 14], [4, 0, 10, 3],

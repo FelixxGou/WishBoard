@@ -60,13 +60,185 @@ def board_outline(rules):
     return [0, 0, "L", *(v / 0.0254 for point in points[1:] for v in point)]
 
 
+def stack_plan(rules, nets=None):
+    """Describe intended layer use separately from the editor's actual copper stack."""
+    count = rules["copper_layers"]
+    if type(count) is not int or count not in range(2, 33, 2):
+        raise ValueError("copper_layers must be even, from 2 to 32")
+    layers = rules.get("inner_layers", [{"role": "unassigned"}] * (count - 2))
+    inner = rules.get("inner_planes")
+    if "inner_planes" in rules:
+        if count != 4 or "inner_layers" in rules:
+            raise ValueError("inner_planes requires a four-layer board without inner_layers")
+        check_fields(inner, {"ground_net", "power_net"}, "inner_planes")
+        names = list(inner.values())
+        if any(not isinstance(name, str) or not name.strip() or name != name.strip() for name in names):
+            raise ValueError("inner_planes requires nonempty ground_net and power_net names")
+        if len(set(names)) != 2:
+            raise ValueError("Ground and power plane nets must differ")
+        layers = [dict(role="ground_reference", net=inner["ground_net"]),
+                  dict(role="power_plane", net=inner["power_net"])]
+    if not isinstance(layers, list) or len(layers) != count - 2:
+        raise ValueError("inner_layers must list every inner layer from top to bottom")
+    plan = [dict(layer_id=1, role="signal", net=None)]
+    roles = {}
+    for layer, item in enumerate(layers, 15):
+        check_fields(item, {"role"}, f"layer {layer}", {"net"})
+        role, net = item["role"], item.get("net")
+        if role in ("ground_reference", "power_plane"):
+            if not isinstance(net, str) or not net.strip() or net != net.strip():
+                raise ValueError(f"Layer {layer} requires a plane net")
+            if roles.setdefault(net, role) != role:
+                raise ValueError(f"Conflicting plane roles for {net}")
+        elif role not in ("signal", "unassigned") or "net" in item:
+            raise ValueError(f"Invalid role or net on inner layer {layer}")
+        plan.append(dict(layer_id=layer, role=role, net=net))
+    if nets is not None and not roles.keys() <= set(nets):
+        raise ValueError(f"Unknown inner plane nets in schematic: {sorted(roles.keys() - set(nets))}")
+    plan.append(dict(layer_id=2, role="signal", net=None))
+    return plan
+
+
+def positive(value, label):
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{label} must be finite and positive")
+    return value
+
+
+def microstrip(target, stack, physical, rules):
+    """TI SNLA187, Fig. 5-1. Dimensions in mm. No solder mask or coplanar copper."""
+    check_fields(target, {"nets", "layer_id", "reference_id", "target_ohm", "tolerance_pct"},
+                 "impedance target", {"gap_mm", "width_mm"})
+    names = target["nets"]
+    if (not isinstance(names, list) or len(names) not in (1, 2)
+            or any(not isinstance(n, str) or not n.strip() or n.strip() != n for n in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("Require one signal net or two distinct differential nets")
+    layer = target["layer_id"]
+    if type(layer) is not int or layer not in (1, 2):
+        raise ValueError("Only outer-layer microstrip estimates are supported")
+    top = layer == 1
+    ref = stack[1 if top else -2]
+    if (type(target["reference_id"]) is not int or ref["layer_id"] != target["reference_id"]
+            or ref["role"] != "ground_reference"):
+        raise ValueError("Microstrip requires the adjacent registered ground reference")
+    dielectric = physical["dielectrics"][0 if top else -1]
+    h, er = dielectric["thickness_mm"], dielectric["er"]
+    t = physical["copper_mm"][0 if top else -1]
+    wanted = positive(target["target_ohm"], "target_ohm")
+    tolerance = positive(target["tolerance_pct"], "tolerance_pct")
+    if tolerance >= 100:
+        raise ValueError("tolerance_pct must be below 100")
+    base = 87 / math.sqrt(er + 1.41)
+    width = target.get("width_mm")
+    low, high = rules["track_mm"]["min"], rules["track_mm"]["max"]
+    if "width_mm" in target and not low <= positive(width, "width_mm") <= high:
+        raise ValueError("Impedance width outside registered track range")
+    factor, gap = 1.0, None
+    if len(names) == 2:
+        gap = positive(target.get("gap_mm", rules["track_gap_mm"]), "gap_mm")
+        if gap < rules["track_gap_mm"]:
+            raise ValueError("Differential edge gap below registered track gap")
+        if width is not None and "gap_mm" not in target:
+            isolated = base * math.log(5.98 * h / (0.8 * width + t))
+            if isolated <= 0 or wanted >= 2 * isolated:
+                raise ValueError("No finite differential gap for this width and target")
+            spacing = -h / 0.96 * math.log((1 - wanted / (2 * isolated)) / 0.48)
+            gap = max(gap, round(spacing, 3))
+        factor = 2 * (1 - 0.48 * math.exp(-0.96 * gap / h))
+    elif "gap_mm" in target:
+        raise ValueError("gap_mm only applies to differential targets")
+    scale = base * factor
+    if width is None:
+        ideal = (5.98 * h * math.exp(-wanted / scale) - t) / 0.8
+        width = min(high, max(low, round(ideal, 3)))
+    if width * len(names) + (gap or 0) > max(rules["width_mm"], rules["height_mm"]):
+        raise ValueError("Trace geometry exceeds board dimensions")
+    estimate = scale * math.log(5.98 * h / (0.8 * width + t))
+    if not (0.1 <= width / h <= 3 and t / h <= 0.5 and 2 <= er <= 6 and estimate > 0):
+        raise ValueError(f"{names}: geometry outside supported microstrip estimate range")
+    error = 100 * (estimate / wanted - 1)
+    if not math.isfinite(error) or abs(error) > tolerance:
+        raise ValueError(f"{names}: estimated {estimate:.3f} ohm at {width} mm outside target tolerance")
+    return dict(target, width_mm=width, gap_mm=gap, reference_net=ref["net"],
+                estimated_ohm=round(estimate, 4), error_pct=round(error, 4))
+
+
+def physical_plan(rules, nets=None):
+    if "physical_stack" not in rules:
+        if "impedance" in rules:
+            raise ValueError("Impedance targets require physical_stack")
+        return {}
+    stack = stack_plan(rules, nets)
+    data = rules["physical_stack"]
+    check_fields(data, {"source", "thickness_mm", "tolerance_mm", "copper_mm", "dielectrics"},
+                 "physical_stack")
+    if not isinstance(data["source"], str) or not data["source"].strip():
+        raise ValueError("Identify the stackup source and revision")
+    copper, gaps = data["copper_mm"], data["dielectrics"]
+    if (not isinstance(copper, list) or len(copper) != len(stack)
+            or not isinstance(gaps, list) or len(gaps) != len(stack) - 1):
+        raise ValueError("Require N copper thicknesses and N-1 dielectric layers")
+    total = math.fsum(positive(t, "copper_mm") for t in copper)
+    for gap in gaps:
+        check_fields(gap, {"thickness_mm", "er"}, "dielectric")
+        total += positive(gap["thickness_mm"], "dielectric thickness")
+        if positive(gap["er"], "er") <= 1:
+            raise ValueError("Dielectric er must exceed 1")
+    nominal = positive(data["thickness_mm"], "thickness_mm")
+    tolerance = positive(data["tolerance_mm"], "tolerance_mm")
+    if tolerance >= nominal or abs(total - nominal) > tolerance + 1e-9:
+        raise ValueError(f"Copper and dielectric thickness {total:g} mm outside board tolerance")
+    targets = rules.get("impedance", [])
+    if not isinstance(targets, list) or ("impedance" in rules and not targets):
+        raise ValueError("impedance must be a nonempty list when supplied")
+    used = {p["net"] for p in stack if p["net"]}
+    estimates = []
+    for target in targets:
+        row = microstrip(target, stack, data, rules)
+        names = set(row["nets"])
+        if names & used or (nets is not None and not names <= set(nets)):
+            raise ValueError(f"Duplicate, plane or unknown impedance nets: {sorted(names)}")
+        used.update(names)
+        estimates.append(row)
+    return {"physical_plan": {"source": data["source"], "calculated_mm": round(total, 9),
+                              "microstrip_estimates": estimates, "fabrication_verified": False}}
+
+
+def physical_differences(rules, actual):
+    """Compare copper and dielectric layers only. Editor totals may include mask."""
+    if "physical_stack" not in rules:
+        return []
+    scale = {"mil": 0.0254, "mm": 1}.get(actual.get("unit"))
+    if not scale:
+        raise ValueError("Unknown physical stackup unit")
+    data = rules["physical_stack"]
+    layers = [p for p in actual["layers"] if p["kind"] in ("copper", "dielectric")]
+    if len(layers) != 2 * rules["copper_layers"] - 1:
+        raise ValueError("Unexpected physical stackup layer count")
+    differences = []
+    for i, layer in enumerate(layers):
+        kind = "dielectric" if i % 2 else "copper"
+        if layer["kind"] != kind:
+            raise ValueError("Unexpected physical stackup order")
+        j = i // 2
+        expected = data["dielectrics"][j] if i % 2 else {"thickness_mm": data["copper_mm"][j]}
+        values = {"thickness_mm": positive(layer["thickness"], kind) * scale}
+        if i % 2:
+            values["er"] = positive(layer["permittivity"], "permittivity")
+        for key, value in values.items():
+            if abs(value - expected[key]) > 1e-6:
+                differences.append(dict(kind=kind, index=j + 1, field=key,
+                                        expected=expected[key], actual=value))
+    return differences
+
+
 def validate_rules(rules):
     check_fields(rules, {"width_mm", "height_mm", "copper_layers", "track_mm", "track_gap_mm"},
-                 "rules", {"edge_notches_mm"})
+                 "rules", {"edge_notches_mm", "inner_planes", "inner_layers", "physical_stack", "impedance"})
     track = rules["track_mm"]
     check_fields(track, {"min", "preferred", "max"}, "track_mm")
-    if type(rules["copper_layers"]) is not int or rules["copper_layers"] not in (2, 4):
-        raise ValueError("copper_layers must be 2 or 4")
+    stack_plan(rules)
     dimensions = {k: rules[k] for k in ("width_mm", "height_mm", "track_gap_mm")}
     for name, value in {**track, **dimensions}.items():
         if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
@@ -77,6 +249,7 @@ def validate_rules(rules):
         raise ValueError("Require min <= preferred <= max for track_mm")
     if min(rules["width_mm"], rules["height_mm"]) <= max(track["preferred"], rules["track_gap_mm"]):
         raise ValueError("Board dimensions must exceed track width and gap")
+    physical_plan(rules)
     return board_outline(rules)
 
 
@@ -113,6 +286,8 @@ def preflight(project, *, routing=False):
     if len(records) != 2 or [json.loads(r.split("||", 1)[0])["type"] for r in records] != ["DOCHEAD", "META"]:
         raise ValueError("Only a blank PCB is supported. Preserve the existing board")
     spec = netlist_check.parse_requirements(load(folder / "connections.json"))
+    stack_plan(rules, spec[1])
+    physical_plan(rules, spec[1])
     export = load(folder / "verified.enet")
     if netlist_check.parse_netlist(export) != (spec[0], spec[2]):
         raise ValueError("Wiring export does not match the full connection specification")
@@ -192,8 +367,9 @@ const items = (await components.getAll()).map(c => ({
     pads:c.getState_Pads(), lcsc:c.getState_SupplierId()
 }));
 const outline = (await lines.getAll(undefined, outlineLayer)).map(l => l.getState_Polygon().getSource());
-const stack = (await layers.getStackup()).layers.filter(l => l.kind === "copper");
-return {id, version:eda.sys_Environment.getEditorCurrentVersion(), items, outline, stack,
+const physicalStack = await layers.getStackup();
+const stack = physicalStack.layers.filter(l => l.kind === "copper");
+return {id, version:eda.sys_Environment.getEditorCurrentVersion(), items, outline, stack, physicalStack,
         width, gap:gap[0], netlist:await eda.pcb_Net.getNetlist("JLCEDA")};
 """
 
@@ -235,12 +411,14 @@ def same_outline(actual, expected):
     return False
 
 
-def verify_board(result, rules, outline, spec, expected, *, reopened):
+def verify_board(result, rules, outline, spec, expected, *, reopened, allow_stack_review=False):
     # The editor can return the old stack immediately after changing layer count.
     if reopened:
         ids = [row["layerId"] for row in result["stack"]]
-        if ids != ([1, 2] if rules["copper_layers"] == 2 else [1, 15, 16, 2]):
+        if ids != [row["layer_id"] for row in stack_plan(rules)]:
             raise ValueError(f"Unexpected copper stack after reopening: {ids}")
+        if not allow_stack_review and physical_differences(rules, result.get("physicalStack", {})):
+            raise ValueError("Physical stack mismatch. Review PCB initialization stack_differences")
     polygons = result["outline"]
     if len(polygons) != 1 or not same_outline(polygons[0], outline):
         raise ValueError(f"PCB outline differs from the specified boundary: {polygons}")
@@ -399,7 +577,7 @@ def initialize(project, folder, source, rules, outline, spec, expected, digest, 
         if not written.get("id") or written["id"] != reopened["id"]:
             raise ValueError("PCB identity changed after reopening")
         verify_board(written, rules, outline, spec, expected, reopened=False)
-    verify_board(reopened, rules, outline, spec, expected, reopened=True)
+    verify_board(reopened, rules, outline, spec, expected, reopened=True, allow_stack_review=True)
     pcb, = folder.rglob("*.epcb2")
     validation = validate_format(exe, pcb, timeout, reopened["id"], reopened["version"])
     project.verify()
@@ -409,13 +587,18 @@ def initialize(project, folder, source, rules, outline, spec, expected, digest, 
     if not recheck:
         with export.open("x", encoding="utf-8") as stream:
             stream.write(reopened["netlist"])
-    ok = validation["ok"]
+    differences = physical_differences(rules, reopened.get("physicalStack", {}))
+    ok = validation["ok"] and not differences
+    status = "pcb_initialized" if ok else "pcb_format_review"
     receipt = {
-        "ok": ok, "status": "pcb_initialized" if ok else "pcb_format_review",
+        "ok": ok, "status": "pcb_stack_review" if differences else status,
+        "editor_stack": reopened.get("physicalStack"), "stack_differences": differences,
+        **physical_plan(rules, spec[1]),
         "path": path.relative_to(project.root).as_posix(), "pcb_uuid": reopened["id"],
         "revision": project.state["revision"], "rules_sha256": digest, "rules": rules,
         "schematic_sha256": project.current["schematic"]["sha256"],
         "erc_eda_version": project.read("erc")["eda_version"], "stack": reopened["stack"],
+        "stack_plan": stack_plan(rules, spec[1]),
         "outline_mil": reopened["outline"][0], "track_mm": reopened["width"],
         "track_gap_mm": reopened["gap"], "components": len(expected),
         "nets": len(spec[1]), "pads": len(spec[2]), "nc": sum(v is None for v in spec[2].values()),
@@ -451,14 +634,17 @@ def main(argv=None):
             if args.recheck or args.plan_only:
                 raise ValueError("--recheck and --plan-only require --project")
             rules = load(args.check_rules)
-            print(json.dumps({"ok": True, "outline_mil": validate_rules(rules), "rules": rules}))
+            print(json.dumps({"ok": True, "outline_mil": validate_rules(rules), "rules": rules,
+                              "stack_plan": stack_plan(rules), **physical_plan(rules)}))
             return 0
         project = Project(args.project)
         inputs = preflight(project)
         target = project.root / f"pcb-r{project.state['revision']:04d}"
         if args.plan_only:
             print(json.dumps({"ok": True, "status": "pcb_planned", "rules": inputs[1],
-                              "outline_mil": inputs[2], "components": len(inputs[4]), "directory": target.name}))
+                              "outline_mil": inputs[2], "stack_plan": stack_plan(inputs[1], inputs[3][1]),
+                              "components": len(inputs[4]), "directory": target.name,
+                              **physical_plan(inputs[1], inputs[3][1])}))
             return 0
         exe = probe.find_eda(args.eda)
         if not args.recheck:

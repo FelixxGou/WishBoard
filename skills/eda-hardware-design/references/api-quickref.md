@@ -4,6 +4,8 @@
 
 ## 桌面版 CLI
 
+2026-12-24 对照[官方 CLI 指南](https://prodocs.lceda.cn/cn/api/guide/cli.html)与 Windows V4.1.128 的 `invoke --help` 核实。`--timeout` 单位为毫秒，`REQUEST_TIMEOUT` 只说明客户端放弃等待，渲染进程可能继续执行。写入前单独调用 `eda.dmt_Project.getCurrentProjectInfo()` 核对目标 UUID 和文档树，再调用下表的 `waitForReady`。只有只读检查超时或尚未就绪且会话回收成功时，才重新打开一次。写入及重开回读分阶段报告，禁止超时后重放写入。
+
 | 命令 | 探测用途 |
 | --- | --- |
 | `open --headless true [--path <file>]` | 创建临时会话，从 JSON 的 `value.sessionId` 取得会话 ID。提供路径时，在会话内调用 `openProject`，再确认工程树就绪。 |
@@ -99,10 +101,13 @@
 - 版本差异记录　[在线 importChanges](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_document.importchanges.html) 列出 `pcb_Document.importChanges(uuid?: string): Promise<boolean>`。V4.1.128 随附 CLI 文档另列可选第二参数 `force?: boolean`。仅在新副本的空 PCB 上执行 `importChanges(undefined, true)`，导入同板原理图并等待完成。检查 `pcb_Document.save(): Promise<boolean>` 后在新会话重开核对，失败不得重放。
 - `pcb_PrimitiveComponent.getAll(layer?: TPCB_LayersOfComponent, primitiveLock?: boolean): Promise<Array<IPCB_PrimitiveComponent>>`。对每个实例调用 `getState_Designator()`、`getState_SupplierId()`、`getState_Footprint()`、`getState_Pads()`。封装 UUID 比对同一工程的原理图网表，封装名与物料号比对 BOM。另用 [pcb_Net.getNetlist(type?: ESYS_NetlistType): Promise<string>](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_net.getnetlist.html) 传入 `"JLCEDA"` 复核。
 - `pcb_Layer.getAllLayers(): Promise<Array<IPCB_LayerItem>>`、[setTheNumberOfCopperLayers(numberOfLayers: TPCB_NumberOfCopperLayers): Promise<boolean>](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_layer.setthenumberofcopperlayers.html) 和 [getStackup(): Promise<IPCB_Stackup>](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_layer.getstackup.html)。四层样例写入后首次读取仍为两层，重开后按铜层顺序核对。
+- 2026-12-24 对照 [EPCB_LayerId](https://prodocs.lceda.cn/cn/api/reference/pro-api.epcb_layerid.html) 与 Windows V4.1.128 的 `doc api` 核实，`TPCB_NumberOfCopperLayers` 接受 2 到 32 的偶数。顶层 1、底层 2，INNER_1 至 INNER_30 对应 15 至 44。对 N 层板按 1、连续 N−2 个内层、2 的顺序检查，走线回读覆盖全部铜层 ID。
 2026-12-24 对照[官方多边形接口](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_mathpolygon.createpolygon.html)及 Windows V4.1.128 的 `doc api`。开槽板框用 `[x0, y0, "L", x1, y1, …, x0, y0]` 显式闭合，不支持 Z。该客户端可能在保存时反转路径方向。官方网页允许返回 undefined，客户端文档的返回类型仅列 IPCB_Polygon，备注也提及无效输入返回 undefined。写入前检查返回值。
 
 - `pcb_MathPolygon.createPolygon(polygon: TPCB_PolygonSourceArray): IPCB_Polygon | undefined` 使用 `["R", x, y, width, height, 0, 0]`，起点为左上角，单位 mil。板框层 11 使用 `pcb_PrimitivePolyline.create(net: string, layer: TPCB_LayersOfLine, polygon: IPCB_Polygon, lineWidth?: number, primitiveLock?: boolean): Promise<IPCB_PrimitivePolyline>`。CLI 明示该层不适用单段 Line。通过 `pcb_PrimitivePolyline.getAll(net?: string, layer?: TPCB_LayersOfLine, primitiveLock?: boolean): Promise<Array<IPCB_PrimitivePolyline>>` 和 `getState_Polygon().getSource()` 回读。
 - [pcb_Drc.getCurrentRuleConfiguration(): Promise<Record<string, any> | undefined>](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_drc.getcurrentruleconfiguration.html) 返回当前配置。仅调整以 mm 表示的单一默认走线宽度和 Track 对 Track 间距，传 `config` 给 [overwriteCurrentRuleConfiguration(ruleConfiguration: Record<string, any>): Promise<boolean>](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_drc.overwritecurrentruleconfiguration.html)。确认重开后的实际值。规则写入与 DRC 检查分开。
+
+2026-12-24 核实 [getStackup()](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_layer.getstackup.html) 从 V4.1.93 提供，签名为 `eda.pcb_Layer.getStackup(): Promise<IPCB_Stackup>`。Windows V4.1.128 实测 `unit` 为 mil。`layers` 按层序排列，用 `kind` 区分 copper、dielectric 和 other，读取 `thickness`，介质另读 `permittivity`。保留 `totalThickness`，它与只计算铜层和介质的口径可能不同。当前脚本仅读取这些物理参数。
 
 ### PCB 文件格式兼容记录
 
@@ -132,6 +137,15 @@
 - [PCB_PrimitiveLine.create](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_primitiveline.create.html) 使用 `pcb_PrimitiveLine.create(net: string, layer: TPCB_LayersOfLine, startX: number, startY: number, endX: number, endY: number, lineWidth?: number, primitiveLock?: boolean): Promise<IPCB_PrimitiveLine | undefined>`。用 `pcb_PrimitiveLine.getAll()` 读取网络、层、线宽及起止坐标，编辑器可能拆分或合并共线段。
 - `pcb_PrimitiveVia.create(net: string, x: number, y: number, holeDiameter: number, diameter: number, viaType?: EPCB_PrimitiveViaType, designRuleBlindViaName?: string | null, solderMaskExpansion?: IPCB_PrimitiveSolderMaskAndPasteMaskExpansion | null, primitiveLock?: boolean): Promise<IPCB_PrimitiveVia | undefined>`。使用前五个参数创建通孔。`pcb_PrimitiveVia.getAll()` 回读网络、坐标、孔径和外径，实测精度 0.1 mil。
 - `pcb_Document.getRatlines(options?: IPCB_RatlineQueryOptions): Promise<{items: Array<IPCB_Ratline>, nextCursor?: string, hasMore: boolean, total?: number}>` 返回飞线。默认单页 200 条，当前拒绝未完整返回的结果。`pcb_Drc.checkDetailed(options?: IPCB_DrcCheckDetailedOptions): Promise<IPCB_DrcResult>` 传 `{includeGroups:true}`。检查 state、failedItems、totalCount 和 violations。V4.1.93 起提供两接口。违规位置为 mil，明细中的 minDistance 和 clearance 为 10 mil。
+
+### PCB 内层铺铜
+
+2026-12-24 对照官方参考和 Windows V4.1.128 的 `doc api` 核实，省略 `eda.`。以下 beta 接口在半离线模式实测。
+
+- [创建边框](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_primitivepour.create.html) 使用 `pcb_PrimitivePour.create(net: string, layer: TPCB_LayersOfCopper, complexPolygon: IPCB_Polygon, pourFillMethod?: EPCB_PrimitivePourFillMethod, preserveSilos?: boolean, pourName?: string, pourPriority?: number, lineWidth?: number, primitiveLock?: boolean): Promise<IPCB_PrimitivePour | undefined>`。矩形由 `pcb_MathPolygon.createPolygon` 生成，传入 `'solid', false`。
+- [重建](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_primitivepour.rebuildallcopperregions.html) 使用 `pcb_PrimitivePour.rebuildAllCopperRegions(): Promise<Array<IPCB_PrimitivePoured>>`。仅在无既有铺铜的新布线副本中执行。
+- `pcb_PrimitivePour.getAll(net?: string, layer?: TPCB_LayersOfCopper, primitiveLock?: boolean): Promise<Array<IPCB_PrimitivePour>>` 枚举边框。回读 `getState_Net()`、`getState_Layer()`、`getState_ComplexPolygon().getSource()`、`getState_PourFillMethod()`、`getState_PreserveSilos()`。
+- [关联填充](https://prodocs.lceda.cn/cn/api/reference/pro-api.ipcb_primitivepour.getcopperregion.html) 使用 `IPCB_PrimitivePour.getCopperRegion(): Promise<IPCB_PrimitivePoured | undefined>`。核对层号及 `getState_PourPrimitiveId()` 与边框 ID，再用 [getState_PourFills()](https://prodocs.lceda.cn/cn/api/reference/pro-api.ipcb_primitivepoured.getstate_pourfills.html) 读取 `Array<IPCB_PrimitivePouredPourFill>`。
 
 ## 自动排版几何
 

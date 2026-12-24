@@ -1,0 +1,26 @@
+{
+  "width_mm": 60,
+  "height_mm": 40,
+  "copper_layers": 4,
+  "track_mm": {"min": 0.12, "preferred": 0.2, "max": 1},
+  "track_gap_mm": 0.12,
+  "inner_layers": [
+    {"role": "ground_reference", "net": "GND"},
+    {"role": "ground_reference", "net": "GND"}
+  ],
+  "physical_stack": {
+    "source": "Illustrative geometry only",
+    "thickness_mm": 1.6,
+    "tolerance_mm": 0.05,
+    "copper_mm": [0.035, 0.035, 0.035, 0.035],
+    "dielectrics": [
+      {"thickness_mm": 0.18, "er": 4.2},
+      {"thickness_mm": 1.1, "er": 4.3},
+      {"thickness_mm": 0.18, "er": 4.2}
+    ]
+  },
+  "impedance": [
+    {"nets": ["CLK"], "layer_id": 1, "reference_id": 15, "target_ohm": 50, "tolerance_pct": 10},
+    {"nets": ["D_P", "D_N"], "layer_id": 2, "reference_id": 16, "target_ohm": 90, "tolerance_pct": 10, "gap_mm": 0.2}
+  ]
+}

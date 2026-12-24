@@ -756,6 +756,14 @@ class Project:
                 or report["drc"]["state"] != "passed" or report["drc"]["failedItems"]
                 or report["drc"]["totalCount"] or report["drc"]["violations"]):
             raise ValueError("Review PCB routing, DRC and connections before registration")
+        board_rules = self.read("task/" + flow["rules"])
+        if ("inner_layers" in board_rules or "impedance" in board_rules or board_rules["copper_layers"] > 4
+                or "routing_layer_ids" in report.get("rules", {})
+                or "differential_pairs" in report.get("rules", {}) or report.get("pair_measurements")
+                or "plane_inset_mm" in report.get("rules", {}) or report.get("planes")
+                or report.get("planned_mil", {}).get("planes")):
+            import pcb_route
+            pcb_route.verify_layer_receipt(report, board_rules)
         digests = {p.relative_to(folder).as_posix(): checksum(p) for p in required}
         if digests != report["checksums"]:
             raise ValueError("PCB routing files changed after verification")
@@ -790,6 +798,14 @@ class Project:
         if task and any(relative in e["files"] for e in self.current.values()):
             raise ValueError("Use separate evidence for each completed task")
         path = self.file(relative)
+        if task and task == flow.get("rules") and path.suffix.lower() == ".json":
+            board = load(path)
+            if isinstance(board, dict) and ("physical_stack" in board or "impedance" in board):
+                import pcb
+                pcb.validate_rules(board)
+                if self.wired():
+                    connections = self.file(self.current["schematic"]["path"]).parent / "connections.json"
+                    pcb.physical_plan(board, pcb.netlist_check.parse_requirements(load(connections))[1])
         if task and task == flow.get("schematic_check") and self.wired():
             self.check_erc_evidence(path)
         if not task and self.read("bom").get("grade") in ("schematic", "production"):

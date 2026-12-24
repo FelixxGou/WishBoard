@@ -1,5 +1,5 @@
 # WishBoard
-面向 Codex 的嘉立创 EDA 专业版硬件设计 Skill，支持自然语言需求澄清、任务规划与批准、资料索引、器件选型与分级 BOM、引脚分配校验、进度报告、工程探测、原理图工程初始化、自动排版、器件放置、原理图布线、ERC、网表语义校验、PCB 初始化、原理图同步、PCB 顶层器件布局、外层本地寻路和 DRC。
+面向 Codex 的嘉立创 EDA 专业版硬件设计 Skill，支持自然语言需求澄清、任务规划与批准、资料索引、器件选型与分级 BOM、引脚分配校验、进度报告、工程探测、原理图工程初始化、自动排版、器件放置、原理图布线、ERC、网表语义校验、PCB 初始化、原理图同步、PCB 顶层器件布局、多层本地寻路和 DRC。
 
 #嘉立创EDA AI生态热身赛
 
@@ -192,7 +192,21 @@ python skills/eda-hardware-design/scripts/pcb.py --project "<项目目录>"
 
 Windows V4.1.128 实测两层和四层矩形板，保存重开后核对 11 个器件、7 个网络和 80 个焊盘，含 37 个 NC。该版本原生保存的文件在严格模式下有 4 个元数据缺字段错误。脚本精确匹配这 4 条记录后用官方兼容模式复验，实测 0 错误、4 警告，严格报告保留在 `format.strict`。其他格式错误仍阻塞布局。
 
-可在规则中填写 `edge_notches_mm`，按已确认的槽口尺寸生成一条闭合板框。槽区会自动用于器件、顶底层铜线和过孔避让。板边相对定位见[布局约束](skills/eda-hardware-design/references/pcb-layout.md)。当前支持四边直角矩形槽。单个沉板连接器可按明确指定的槽口拼接 U 形轮廓，刀具圆角及装配适用性需人工确认。Windows V4.1.128 半离线实测 30 × 20 mm 双层板，上边开槽宽 4 mm、深 8 mm，重开回读 14 段铜线、0 过孔，4 条飞线清零，DRC 通过。多边多槽仅在离线测试覆盖。
+可在规则中填写 `edge_notches_mm`，按已确认的槽口尺寸生成一条闭合板框。槽区会自动用于器件、各信号层铜线和过孔避让。板边相对定位见[布局约束](skills/eda-hardware-design/references/pcb-layout.md)。当前支持四边直角矩形槽。单个沉板连接器可按明确指定的槽口拼接 U 形轮廓，刀具圆角及装配适用性需人工确认。Windows V4.1.128 半离线实测 30 × 20 mm 双层板，上边开槽宽 4 mm、深 8 mm，重开回读 14 段铜线、0 过孔，4 条飞线清零，DRC 通过。多边多槽仅在离线测试覆盖。
+
+### 物理层叠与阻抗估算
+
+在仓库根目录运行以下示例，无需启动 EDA。
+
+```shell
+python skills/eda-hardware-design/scripts/pcb.py --check-rules skills/eda-hardware-design/assets/pcb-impedance.template.json
+```
+
+[填写板厚、铜厚、介质和阻抗目标](skills/eda-hardware-design/references/pcb-impedance.md)后，检查 `physical_plan`。支持外层单端和差分微带线估算、线宽与间距反算。初始化会读取 EDA 实际层叠，发现差异返回 `pcb_stack_review` 并暂停布局。脚本不写入物理参数，存在控阻目标时普通寻路暂停。Windows V4.1.128 半离线实测，四层样例的 8 项差异在复检中复现，布局被拦截。匹配的合成对照样例通过布局预览。生产前仍需板厂确认。
+
+支持 2 至 32 的偶数铜层。用 [`inner_layers`](skills/eda-hardware-design/references/pcb.md#多层板规划) 按顺序声明内层信号、参考地、电源或预留用途。未指定的内层默认预留。布线规则可用 `routing_layer_ids` 限制信号层。六层和八层样例已通过从双页初始化到布线登记的完整桌面测试。八层板选层 `[1, 18]`，分阶段实测重开后 22 段线、4 个通孔，15 和 20 层各一个填充，零飞线且 DRC 通过。十层至三十二层仅做离线校验。
+
+四层板可选填 `inner_planes`，给两层内层指定参考地网和电源网。初始化前核对网名，回执中的 `stack_plan` 记录用途，`stack` 记录实测铜层。在布线规则中增加 `"plane_inset_mm": 0.6` 并填写 `via_mm` 可启用[内层铺铜](skills/eda-hardware-design/references/pcb-routing.md#内层铺铜)。数值仅供测试。限无槽口、无禁布区的矩形板，未启用时只在选定信号层寻路。阻抗和回流路径另行复核。
 
 ## PCB 元器件自动布局
 
@@ -207,14 +221,24 @@ Windows V4.1.128 半离线实测 60 × 40 mm 四层板，11 个顶层器件。�
 
 ## PCB 本地布线
 
-从已复核并登记的布局副本开始。按[本地布线指南](skills/eda-hardware-design/references/pcb-routing.md)确认网络分组、走线顺序、线宽、间距、禁布区及过孔。使用 Python 3.10+ 标准库实现八方向 A*，支持顶层走线和通孔换至底层。嘉立创 EDA 负责读取板图、按指定坐标逐段写入、保存重开和 DRC。禁止调用内置自动布线。预览也需要桌面端。
+从已复核并登记的布局副本开始。按[本地布线指南](skills/eda-hardware-design/references/pcb-routing.md)确认网络分组、走线顺序、线宽、间距、禁布区及过孔。使用 Python 3.10+ 标准库实现八方向 A*，支持顶层走线和通孔换至其他选定信号层。嘉立创 EDA 负责读取板图、按指定坐标逐段写入、保存重开和 DRC。禁止调用内置自动布线。预览也需要桌面端。
 
 ```shell
 python skills/eda-hardware-design/scripts/pcb_route.py --project "<项目目录>" --rules "<布线规则路径>" --plan-only
 python skills/eda-hardware-design/scripts/pcb_route.py --project "<项目目录>" --rules "<布线规则路径>"
 ```
 
-Windows V4.1.128 半离线实测，四电容双层板从 4 条飞线降至 0，重开后 12 段导线、0 个过孔，DRC 通过。STM32 四层样例的 J1 通过 [`recessed` 布局规则](skills/eda-hardware-design/references/pcb-layout.md#沉板连接器)对齐下板边，重开后外框与封装轮廓接合。9 项焊盘间距违规仍会阻塞登记。旧布局也会在布线前返回 1，保留 36 条待布飞线，未写铜。两个样例的文件格式均为兼容通过。示例仅验证单端连通性，差分、等长、受控阻抗、铺铜及生产文件交付尚未实现。
+[差分对布线](skills/eda-hardware-design/references/pcb-pairs.md)使用 [differential_pairs 模板](skills/eda-hardware-design/assets/pcb-pair.template.json)明确配对。支持两端对齐的水平或竖直主干、45° 扇出、成对通孔、主干间距及长度差检查。双层四电容样板实测底层平行段 6.8072 mm，每线约 20.285 mm，各 2 个过孔，中心线长度差为 0，重开后零飞线且 DRC 通过。只验证几何，未实测信号质量。暂不支持任意转弯及蛇形补偿。
+
+Windows V4.1.128 半离线实测，六层交叉网络样板重开后在顶层和内层 16 共核对 22 段线、4 个通孔，15 和 18 层各一块填充，飞线 4 → 0，DRC 通过。四电容四层板重开后 15、16 层各有一块实心填充，14 段导线、2 个过孔，飞线从 4 降至 0，DRC 通过。格式检查保留严格模式错误，兼容模式 0 错误、4 警告。四电容双层板从 4 条飞线降至 0，重开后 12 段导线、0 个过孔，DRC 通过。STM32 四层样例的 J1 通过 [`recessed` 布局规则](skills/eda-hardware-design/references/pcb-layout.md#沉板连接器)对齐下板边，重开后外框与封装轮廓接合。9 项焊盘间距违规仍会阻塞登记。旧布局也会在布线前返回 1，保留 36 条待布飞线，未写铜。两个样例的文件格式均为兼容通过。实际阻抗、时延、回流路径及生产交付仍需另行验证。
+
+## EDA 会话与超时
+
+原理图初始化和画布写入前，脚本在同一会话中先只读核对工程 ID、文档树和就绪状态。就绪检查每次最多等待 30 秒，若 `--timeout` 更短则取该值，另有 CLI 通信余量。只读检查超时或未就绪时，仅在原会话成功关闭后允许换一次新会话。各阶段单独计时，`--timeout` 不代表整条流程的总时长。
+
+2026-12-24 在 Windows V4.1.128 半离线模式下依次完成八层板和双层开槽板的桌面测试。历史超时原因仍待确认。
+
+遇到 `Write not sent` 表示业务写入尚未发送，打开工程仍可能生成默认文件。遇到 `Outcome unknown` 表示写入已发出，客户端可能仍在执行。保留副本并检查落盘情况，不重放写入，也不要用未验证文件登记任务。关闭会话失败时停止，勿强制关闭用户窗口。
 
 ## EDA 探测
 
