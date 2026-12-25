@@ -49,6 +49,7 @@ pcb-routed-r[0-9]*/
 wishboard-pcb-routing.json
 eda-r[0-9]*/
 .wishboard/
+.workbuddy/
 
 # Python
 __pycache__/
