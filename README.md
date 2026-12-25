@@ -190,7 +190,7 @@ python skills/eda-hardware-design/scripts/pcb.py --project "<项目目录>"
 
 已有初始化副本时，执行 `python skills/eda-hardware-design/scripts/pcb.py --project "<项目目录>" --recheck`，在临时副本上重开核验。新报告输出至标准输出，保留原工程和回执。
 
-Windows V4.1.128 实测两层和四层矩形板，保存重开后核对 11 个器件、7 个网络和 80 个焊盘，含 37 个 NC。该版本原生保存的文件在严格模式下有 4 个元数据缺字段错误。脚本精确匹配这 4 条记录后用官方兼容模式复验，实测 0 错误、4 警告，严格报告保留在 `format.strict`。其他格式错误仍阻塞布局。
+Windows V4.1.128 实测两层和四层矩形板，保存重开后核对 11 个器件、7 个网络和 80 个焊盘，含 37 个 NC。该版本原生保存的文件在严格模式下有 4 个元数据缺字段错误。脚本精确匹配这 4 条记录后用官方兼容模式复验，实测 0 错误、4 警告，严格报告保留在 `format.strict`。V4.1.140 仅在文档头版本也为 4.1.140 且同样四条元数据诊断精确匹配时进行兼容复验。混合版本的严格错误仍阻塞。
 
 可在规则中填写 `edge_notches_mm`，按已确认的槽口尺寸生成一条闭合板框。槽区会自动用于器件、各信号层铜线和过孔避让。板边相对定位见[布局约束](skills/eda-hardware-design/references/pcb-layout.md)。当前支持四边直角矩形槽。单个沉板连接器可按明确指定的槽口拼接 U 形轮廓，刀具圆角及装配适用性需人工确认。Windows V4.1.128 半离线实测 30 × 20 mm 双层板，上边开槽宽 4 mm、深 8 mm，重开回读 14 段铜线、0 过孔，4 条飞线清零，DRC 通过。多边多槽仅在离线测试覆盖。
 
@@ -228,7 +228,9 @@ python skills/eda-hardware-design/scripts/pcb_route.py --project "<项目目录>
 python skills/eda-hardware-design/scripts/pcb_route.py --project "<项目目录>" --rules "<布线规则路径>"
 ```
 
-[差分对布线](skills/eda-hardware-design/references/pcb-pairs.md)使用 [differential_pairs 模板](skills/eda-hardware-design/assets/pcb-pair.template.json)明确配对。支持两端对齐的水平或竖直主干、45° 扇出、成对通孔、主干间距及长度差检查。双层四电容样板实测底层平行段 6.8072 mm，每线约 20.285 mm，各 2 个过孔，中心线长度差为 0，重开后零飞线且 DRC 通过。只验证几何，未实测信号质量。暂不支持任意转弯及蛇形补偿。
+可在布线规则中启用 [参考平面检查](skills/eda-hardware-design/references/pcb-routing.md#参考平面与换层回流) `reference_check`，按指定网络核对相邻地层、实际铺铜缺口和最近回流地孔距离。预览只检查计划，写入和重开后分别检查填充轮廓。差分对可用 `max_fanout_mm` 限制最长端部扇出。未配置时保留原流程。Windows V4.1.140 四层样板实测两条顶层信号的地层覆盖和重开登记通过。换层回流距离和扇出上限仅通过离线测试。
+
+[差分对布线](skills/eda-hardware-design/references/pcb-pairs.md)使用 [differential_pairs 模板](skills/eda-hardware-design/assets/pcb-pair.template.json)明确配对。支持两端对齐的水平或竖直主干、45° 扇出、成对通孔、主干间距及长度差检查。双层四电容样板实测底层平行段 6.8072 mm，每线约 20.285 mm，各 2 个过孔，中心线长度差为 0，重开后零飞线且 DRC 通过。只验证几何，未实测信号质量。可用 `max_detour_mm` 启用最多四段成对 45° 绕障，用 `max_tuning_mm` 启用短线多段梯形补偿。两项可联合使用。最短耦合长度按最长连续平行段验收。Windows V4.1.140 半离线实测，绕障样板最长连续段 4.3688 mm。独立补长样板的短线向外偏移 0.1016 mm 后两条中心线等长，最长连续段 6.096 mm。
 
 Windows V4.1.128 半离线实测，六层交叉网络样板重开后在顶层和内层 16 共核对 22 段线、4 个通孔，15 和 18 层各一块填充，飞线 4 → 0，DRC 通过。四电容四层板重开后 15、16 层各有一块实心填充，14 段导线、2 个过孔，飞线从 4 降至 0，DRC 通过。格式检查保留严格模式错误，兼容模式 0 错误、4 警告。四电容双层板从 4 条飞线降至 0，重开后 12 段导线、0 个过孔，DRC 通过。STM32 四层样例的 J1 通过 [`recessed` 布局规则](skills/eda-hardware-design/references/pcb-layout.md#沉板连接器)对齐下板边，重开后外框与封装轮廓接合。9 项焊盘间距违规仍会阻塞登记。旧布局也会在布线前返回 1，保留 36 条待布飞线，未写铜。两个样例的文件格式均为兼容通过。实际阻抗、时延、回流路径及生产交付仍需另行验证。
 
@@ -243,7 +245,7 @@ Windows V4.1.128 半离线实测，六层交叉网络样板重开后在顶层和
 ## EDA 探测
 
 - Python 3.10+，仅使用标准库。
-- [嘉立创 EDA 专业版桌面客户端](https://prodocs.lceda.cn/cn/api/guide/cli.html) V4.1.70+。将 `lceda-pro`（国内版）或 `easyeda-pro`（国际版）放入 `PATH`，也可用 `--eda` 指定可执行文件。
+- [嘉立创 EDA 专业版桌面客户端](https://prodocs.lceda.cn/cn/api/guide/cli.html) 从 V4.1.70 起内置 CLI。新环境建议 V4.1.138 或更高版本，本轮实测 V4.1.140。V4.1.138 本身未实机验证。功能可用性和文件格式需逐项核验。将 `lceda-pro`（国内版）或 `easyeda-pro`（国际版）放入 `PATH`，也可用 `--eda` 指定可执行文件。
 - Tested on：Windows、Python 3.11、嘉立创 EDA 专业版 V4.1.128（半离线模式、本地 `.eprj3`）。
 
 ```shell

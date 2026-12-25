@@ -113,7 +113,9 @@
 
 2026-12-23 核实 Windows 专业版 V4.1.128 本机 `format validate --help`、`doc format --class-name TPreference` 和 `TPrimitive`。格式定义要求 `preferenceConfig` 和 `display`。该版原生 PCB 保存时会省略前者，并输出三条仅含颜色的 PRIMITIVE 记录（DRC、PROHIBITEDREGION、PARTITION，层号 0）。`eda.sys_Environment.getEditorCurrentVersion(onlySemantic?: boolean): string` 读取当前编辑器版本。
 
-先执行 `format validate --file <PCB>`。仅当编辑器版本和 PCB 文档头均为 4.1.128、实际 PCB 标识和诊断位置匹配、仅有上述 4 项 SCHEMA_REQUIRED 且无其他警告时，追加 `--lenient true` 再校验同一文件。该参数对所有缺字段全局生效，须核对两次文件摘要、文档列表、诊断条目及总数，唯一允许的变化是这 4 项从错误转成警告。保留严格报告。不得使用 `--no-schema`。
+2026-12-25 对照[官方 CLI 指南](https://prodocs.lceda.cn/cn/api/guide/cli.html)和 `format validate --help`，在 Windows V4.1.140 半离线新建样例验证相同四条元数据诊断。V4.1.140 打开旧版样例仍可能保留 V4.1.128 文档头，此时禁止兼容放行。
+
+先执行 `format validate --file <PCB>`。仅当编辑器版本和 PCB 文档头同为 4.1.128 或同为 4.1.140、实际 PCB 标识和诊断位置匹配、仅有上述 4 项 SCHEMA_REQUIRED 且无其他警告时，追加 `--lenient true` 再校验同一文件。该参数对所有缺字段全局生效，须核对两次文件摘要、文档列表、诊断条目及总数，唯一允许的变化是这 4 项从错误转成警告。保留严格报告。不得使用 `--no-schema`。
 
 ### PCB 器件几何与移动
 
@@ -145,6 +147,8 @@
 - [创建边框](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_primitivepour.create.html) 使用 `pcb_PrimitivePour.create(net: string, layer: TPCB_LayersOfCopper, complexPolygon: IPCB_Polygon, pourFillMethod?: EPCB_PrimitivePourFillMethod, preserveSilos?: boolean, pourName?: string, pourPriority?: number, lineWidth?: number, primitiveLock?: boolean): Promise<IPCB_PrimitivePour | undefined>`。矩形由 `pcb_MathPolygon.createPolygon` 生成，传入 `'solid', false`。
 - [重建](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_primitivepour.rebuildallcopperregions.html) 使用 `pcb_PrimitivePour.rebuildAllCopperRegions(): Promise<Array<IPCB_PrimitivePoured>>`。仅在无既有铺铜的新布线副本中执行。
 - `pcb_PrimitivePour.getAll(net?: string, layer?: TPCB_LayersOfCopper, primitiveLock?: boolean): Promise<Array<IPCB_PrimitivePour>>` 枚举边框。回读 `getState_Net()`、`getState_Layer()`、`getState_ComplexPolygon().getSource()`、`getState_PourFillMethod()`、`getState_PreserveSilos()`。
+- 2026-12-25 核对 V4.1.140 目标环境的[填充区域](https://prodocs.lceda.cn/cn/api/reference/pro-api.ipcb_primitivepouredpourfill.html)。`IPCB_PrimitivePouredPourFill` 提供 `fill: boolean`、`lineWidth: number`、`path: IPCB_ComplexPolygon`。[getSource()](https://prodocs.lceda.cn/cn/api/reference/pro-api.ipcb_complexpolygon.getsource.html) 返回 `TPCB_PolygonSourceArray | Array<TPCB_PolygonSourceArray>`，单个轮廓会省略最外层数组。仅启用参考平面检查时读取轮廓。
+- [单多边形源数组](https://prodocs.lceda.cn/cn/api/reference/pro-api.tpcb_polygonsourcearray.html)通用说明采用 SVG 坐标。2026-12-25 Windows V4.1.140 半离线四层矩形样板的实际填充路径与此处其他图元 Y 同向，坐标乘 10 后与 mil 对齐，四边各内缩 4 mil。两段同向 180° ARC 组成圆形避空，圆心与异网过孔重合。仅适用于该填充读数，勿套用到其他接口。
 - [关联填充](https://prodocs.lceda.cn/cn/api/reference/pro-api.ipcb_primitivepour.getcopperregion.html) 使用 `IPCB_PrimitivePour.getCopperRegion(): Promise<IPCB_PrimitivePoured | undefined>`。核对层号及 `getState_PourPrimitiveId()` 与边框 ID，再用 [getState_PourFills()](https://prodocs.lceda.cn/cn/api/reference/pro-api.ipcb_primitivepoured.getstate_pourfills.html) 读取 `Array<IPCB_PrimitivePouredPourFill>`。
 
 ## 自动排版几何

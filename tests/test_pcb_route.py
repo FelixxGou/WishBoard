@@ -140,6 +140,78 @@ class RoutingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "corridor"):
             self.route()
 
+    def test_paired_bends_and_continuous_minimum(self):
+        self.paired_board(2)
+        self.rules["keepouts_mm"] = [[5, 3.3, 6, 3.6]]
+        pair = self.rules["differential_pairs"][0]
+        with self.assertRaisesRegex(ValueError, "corridor"):
+            self.route()
+        pair.update(max_detour_mm=1.5, min_coupled_mm=1.5)
+        plan = self.route()
+        metrics, = route.pair_report(plan, self.rules)
+        self.assertEqual(metrics["coupled_sections"], 3)
+        self.assertEqual(metrics["skew_mm"], 0)
+        self.assertEqual(metrics["vias_per_net"], 2)
+        self.assertGreaterEqual(metrics["longest_coupled_mm"], 1.5)
+        self.assertEqual(self.route(), plan)
+        pair["min_coupled_mm"] = metrics["coupled_mm"]
+        with self.assertRaisesRegex(ValueError, "continuous"):
+            route.pair_report(plan, self.rules)
+        pair.update(max_detour_mm=0.1, min_coupled_mm=1)
+        with self.assertRaisesRegex(ValueError, "configured limit"):
+            route.pair_report(plan, self.rules)
+        with self.assertRaisesRegex(ValueError, "corridor"):
+            self.route()
+
+    def test_two_opposite_detours_with_tuning(self):
+        self.paired_board(2)
+        self.rows[1][3] = self.rows[3][3] = 648
+        self.board["width_mm"] = 20
+        pair = self.rules["differential_pairs"][0]
+        pair.update(gap_mm=0.328, max_detour_mm=2, max_tuning_mm=0.11, min_coupled_mm=1)
+        self.rules["keepouts_mm"] = [[6.7, 0, 7.1, 3.55], [11, 3.35, 11.5, 10]]
+        plan = self.route()
+        metrics, = route.pair_report(plan, self.rules)
+        self.assertEqual((metrics["detour_count"], metrics["tuning_count"]), (2, 1))
+        self.assertEqual(metrics["skew_mm"], 0)
+        self.assertEqual(metrics["vias_per_net"], 2)
+        self.assertEqual(self.route(), plan)
+        for field in ("max_detour_mm", "max_tuning_mm"):
+            old = pair.pop(field)
+            with self.assertRaises(ValueError):
+                route.pair_report(plan, self.rules)
+            with self.assertRaises(ValueError):
+                self.route()
+            pair[field] = old
+
+    def test_two_tuning_pulses(self):
+        self.paired_board(2)
+        self.rows[1][3] = self.rows[3][3] = 648
+        self.rows[1][4] = 144
+        self.board["width_mm"] = 20
+        pair = self.rules["differential_pairs"][0]
+        pair.update(max_tuning_mm=0.11, min_coupled_mm=1)
+        metrics, = route.pair_report(self.route(), self.rules)
+        self.assertEqual((metrics["detour_count"], metrics["tuning_count"]), (0, 2))
+        self.assertEqual(metrics["skew_mm"], 0)
+
+    def test_pair_tuning_on_short_lane(self):
+        self.paired_board()
+        pair = self.rules["differential_pairs"][0]
+        pair.update(gap_mm=0.328, max_tuning_mm=0.11)
+        metrics, = route.pair_report(self.route(), self.rules)
+        self.assertEqual(metrics["skew_mm"], 0)
+        self.assertEqual(metrics["coupled_sections"], 2)
+        self.assertEqual(sorted(metrics["offsets_mm"]), [0, 0.1016])
+        pair["max_tuning_mm"] = 0.1
+        with self.assertRaisesRegex(ValueError, "corridor"):
+            self.route()
+
+    def test_diagonal_gap_needs_perpendicular_clearance(self):
+        lanes = [[((i, i+y), (i+1, i+1+y), 1) for i in range(10)] for y in (0, 4)]
+        with self.assertRaisesRegex(ValueError, "clearance"):
+            route.check_bend_spacing(lanes, 0, 4)
+
     def test_pair_rule_checks(self):
         self.paired_board()
         valid, = self.rules["differential_pairs"]
@@ -231,6 +303,123 @@ class RoutingTests(unittest.TestCase):
         self.rows.extend([[ref, "1", "B", x, 80, 1, ["RECT", 24, 24, 0], 0, None]
                           for ref, x in (("J4", 48), ("J5", 408))])
 
+    def test_fanout_limit_and_readback(self):
+        self.paired_board()
+        pair = self.rules["differential_pairs"][0]
+        pair["max_fanout_mm"] = 1.2
+        plan = self.route()
+        report, = route.pair_report(plan, self.rules)
+        self.assertAlmostEqual(report["longest_fanout_mm"], 8 * 0.1016 * 2**0.5)
+        pair["max_fanout_mm"] = 1
+        with self.assertRaisesRegex(ValueError, "corridor"):
+            self.route()
+        with self.assertRaisesRegex(ValueError, "fanout"):
+            route.pair_report(plan, self.rules)
+
+    def reference_case(self):
+        self.plane_board()
+        self.rules["classes"][0]["nets"].append("CLK")
+        self.rules["reference_check"] = dict(nets=["CLK"], ground_net="A", margin_mm=0.05,
+                                             max_return_via_mm=1)
+        self.rows.extend([[ref, "1", "CLK", x, 316, 1, ["RECT", 24, 24, 0], 0, None]
+                          for ref, x in (("J6", 48), ("J7", 408))])
+        plan = self.route()
+        planes = [dict(p, method="solid", islands=False, fills=1,
+                       regions=[[True, 0, p["outline"]]]) for p in plan["planes"]]
+        return plan, planes
+
+    def test_reference_crossing_hole_and_edge_clearance(self):
+        plan, planes = self.reference_case()
+        def read():
+            return route.reference_report(self.board, self.rules, plan, planes)
+        self.assertTrue(read()["ok"])
+        planes[0]["fills"] = 2
+        planes[0]["regions"].append([False, 0, ["R", 201, 325, 1, 20, 0, 0]])
+        self.assertEqual(read()["findings"][0]["reason"], "reference_gap")
+        planes[0]["regions"][1][2][2] = 340
+        self.assertFalse(read()["ok"])
+        planes[0]["regions"][1][2][2] = 350
+        self.assertTrue(read()["ok"])
+        planes[0]["regions"].pop()
+        with self.assertRaises(ValueError):
+            read()
+
+    def test_reference_polygon_holes_and_diagonals(self):
+        outside = [0, 0, "L", 100, 0, 100, 100, 0, 100, 0, 0]
+        hole = [45, 40, "L", 55, 50, 45, 60, 45, 40]
+        region = route.fill_regions(dict(fills=1, regions=[[True, 0, [outside, hole]]]))
+        self.assertFalse(route.covered(region, (10, 10), (90, 90), 1))
+        self.assertFalse(route.covered(region, (46, 50), (50, 50), 0.2))
+        self.assertTrue(route.covered(region, (10, 10), (90, 10), 1))
+        region = route.fill_regions(dict(fills=1, regions=[[True, 0, [outside, ["CIRCLE", 50, 50, 5]]]]))
+        self.assertFalse(route.covered(region, (10, 56), (90, 56), 1))
+        self.assertTrue(route.covered(region, (10, 57), (90, 57), 1))
+        with self.assertRaises(ValueError):
+            route.polygon_ring([0, 0, "UNKNOWN", 5, 5, 5, 6])
+
+    def test_reference_ten_mil_fill_with_arc_void(self):
+        outer = [1.4, 1.4, "L", 1.4, 8.6, 10.6, 8.6, 10.6, 1.4, 1.4, 1.4]
+        hole = [6, 3, "ARC", 180, 4, 3, "ARC", 180, 6, 3]
+        plane = dict(outline=["R", 10, 90, 100, 80, 0, 0], fills=1, regions=[[True, 0, [outer, hole]]])
+        region = route.fill_regions(plane)
+        self.assertFalse(route.covered(region, (20, 30), (90, 30), 1))
+        self.assertTrue(route.covered(region, (20, 70), (90, 70), 1))
+        outer[3] = -1
+        with self.assertRaisesRegex(ValueError, "units"):
+            route.fill_regions(plane)
+
+    def test_reference_transition_and_stack(self):
+        plan, _ = self.reference_case()
+        def read():
+            return route.reference_report(self.board, self.rules, plan)
+        plan["tracks"].append(["CLK", 2, 7, 100, 100, 200, 100])
+        self.assertEqual(read()["findings"][0]["reason"], "no_adjacent_ground")
+        plan["tracks"].pop()
+        _, x, y, hole, diameter = plan["vias"][0]
+        plan["vias"].append(["CLK", x+32, y, hole, diameter])
+        self.assertTrue(read()["ok"])
+        self.rules["reference_check"]["max_return_via_mm"] = 0.8
+        self.assertEqual(read()["findings"][0]["reason"], "missing_nearby_ground_via")
+        for change in (dict(ground_net="B"), dict(nets=["CLK", "CLK"]), dict(margin_mm=-1)):
+            with self.assertRaises(ValueError):
+                route.settings(dict(self.rules, reference_check=dict(self.rules["reference_check"], **change)),
+                               self.board, {"A", "B", "CLK"})
+
+    def test_reference_return_via_outside_plane(self):
+        plan, _ = self.reference_case()
+        plan["vias"].extend([["A", 22, 316, 10, 24], ["CLK", 48, 316, 10, 24]])
+        report = route.reference_report(self.board, self.rules, plan)
+        self.assertFalse(report["ok"])
+        self.assertGreater(report["transitions"][0]["nearest_ground_mm"], 1)
+
+    def test_reference_inner_signal_checks_both_ground_layers(self):
+        plan, _ = self.reference_case()
+        self.board.pop("inner_planes")
+        ground = dict(role="ground_reference", net="A")
+        self.board.update(copper_layers=6, inner_layers=[ground, dict(role="signal"), ground,
+                                                        dict(role="power_plane", net="B")])
+        plan["planes"] = route.plane_plan(self.board, self.rules)
+        for row in plan["tracks"]:
+            if row[0] == "CLK":
+                row[1] = 16
+        planes = [dict(p, fills=1, regions=[[True, 0, p["outline"]]]) for p in plan["planes"]]
+        planes[1]["regions"][0][2] = [planes[1]["outline"], ["CIRCLE", 200, 316, 10]]
+        result = route.reference_report(self.board, self.rules, plan, planes)
+        self.assertEqual([c["reference_id"] for c in result["checked"]], [15, 17])
+        self.assertEqual({c["reference_id"] for c in result["findings"]}, {17})
+
+    def test_reference_registration_recomputes_fills(self):
+        plan, planes = self.reference_case()
+        final = route.reference_report(self.board, self.rules, plan, planes)
+        report = dict(planned_mil=plan, rules=self.rules, stack_plan=pcb.stack_plan(self.board),
+                      routing_layer_ids=[1, 2], via_count=len(plan["vias"]), planes=planes,
+                      reference_preview=route.reference_report(self.board, self.rules, plan),
+                      reference_written=final, reference_reopened=final)
+        route.verify_layer_receipt(report, self.board)
+        planes[0]["regions"][0][2] = [planes[0]["outline"], ["CIRCLE", 200, 316, 10]]
+        with self.assertRaisesRegex(ValueError, "Reference"):
+            route.verify_layer_receipt(report, self.board)
+
     def test_plane_vias_and_readback(self):
         self.plane_board()
         planned = self.route()
@@ -312,7 +501,19 @@ class RoutingTests(unittest.TestCase):
     def test_desktop_differential(self):
         self.desktop_board([], paired=True)
 
-    def desktop_board(self, cuts, planes=False, multilayer=None, paired=False):
+    @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in differential detour")
+    def test_desktop_pair_detour(self):
+        self.desktop_board([], paired=True, detour=True)
+
+    @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in differential tuning")
+    def test_desktop_pair_tuning(self):
+        self.desktop_board([], paired=True, tuning=True)
+
+    @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in joint detour and tuning")
+    def test_desktop_pair_combined(self):
+        self.desktop_board([], paired=True, detour=True, tuning=True)
+
+    def desktop_board(self, cuts, planes=False, multilayer=None, paired=False, detour=False, tuning=False):
         case = fixtures.RevisionTests()
         case.setUp()
         self.addCleanup(case.doCleanups)
@@ -336,6 +537,8 @@ class RoutingTests(unittest.TestCase):
         case.cli("complete", "TASK-4", case.write("review.json", {"simulated": True}))
         board = dict(self.board, width_mm=30, height_mm=20, copper_layers=2)
         if planes:
+            self.rules["reference_check"] = dict(nets=["LINK", "RETURN"], ground_net="N0",
+                                                 margin_mm=0.05, max_return_via_mm=1)
             board.update(copper_layers=4, inner_planes=dict(ground_net="N0", power_net="N1"))
         if multilayer:
             reserved = [dict(role="unassigned")] if multilayer == 8 else []
@@ -356,6 +559,14 @@ class RoutingTests(unittest.TestCase):
             constraints["rotation_deg"] = {"C20": 180}
             self.rules.update(via_mm=dict(diameter=0.61, hole=0.31), differential_pairs=[
                 dict(nets=["N0", "N1"], gap_mm=0.328, max_skew_mm=0, layer_id=2, min_coupled_mm=6)])
+            if detour:
+                self.rules["differential_pairs"][0].update(max_detour_mm=2, min_coupled_mm=3)
+                self.rules["keepouts_mm"] = [[14.5, 9.75, 15.5, 10.25]]
+            if tuning:
+                self.rules["differential_pairs"][0].update(gap_mm=0.2264, max_tuning_mm=0.15, min_coupled_mm=5)
+            if detour and tuning:
+                self.rules["differential_pairs"][0]["min_coupled_mm"] = 0.7
+                self.rules["keepouts_mm"] = [[13.45, 0, 13.75, 10.05], [16.6, 9.95, 16.9, 20]]
         if cuts:
             self.assertEqual(init["outline_mil"][2], "L")
             fixed.pop("C20")
@@ -384,10 +595,25 @@ class RoutingTests(unittest.TestCase):
             pair, = report["pair_measurements"]
             self.assertEqual(pair["skew_mm"], 0)
             self.assertEqual(pair["vias_per_net"], 2)
-            self.assertGreaterEqual(pair["coupled_mm"], 6)
+            if detour and tuning:
+                self.assertEqual((pair["detour_count"], pair["tuning_count"]), (2, 1))
+                self.assertGreaterEqual(pair["longest_coupled_mm"], 0.7)
+            elif detour:
+                self.assertGreaterEqual(pair["longest_coupled_mm"], 3)
+                self.assertEqual(pair["coupled_sections"], 3)
+            elif tuning:
+                self.assertGreaterEqual(pair["longest_coupled_mm"], 5)
+                self.assertEqual(sorted(pair["offsets_mm"]), [0, 0.1016])
+            else:
+                self.assertGreaterEqual(pair["coupled_mm"], 6)
         if multilayer:
             used = {t[1] for t in report["planned_mil"]["tracks"]}
             self.assertTrue(used <= {1, *inner} and used.intersection(inner))
+        if planes:
+            self.assertEqual(planned["reference_preview"]["source"], "outline")
+            self.assertEqual(report["reference_reopened"]["source"], "pour_fills")
+            self.assertTrue(report["reference_reopened"]["ok"])
+            self.assertEqual(report["reference_written"], report["reference_reopened"])
         if planes or multilayer:
             self.assertEqual(sorted((p["layer"], p["net"]) for p in report["planes"]),
                              [(15, "N0"), (multilayer + 12 if multilayer else 16, "N1")])

@@ -58,7 +58,7 @@ python scripts/pcb.py --project "<项目目录>"
 ## 处理结果
 
 - 退出 0 表示相应操作通过。正式同步时查看 `wishboard-pcb.json` 和 `pcb.enet`。仍需人工复核板框、层叠和工艺适用性。
-- `format.mode` 为 `editor_4.1.128` 时明确报告兼容通过。严格校验在编辑器偏好和三条颜色记录上报告缺字段，兼容检查产生 4 条警告。保留 `format.strict` 和 `format.problems`。具体匹配条件见 [API 速查](api-quickref.md)。
+- `format.mode` 为 `editor_4.1.128` 或 `editor_4.1.140` 时明确报告兼容通过。严格校验在编辑器偏好和三条颜色记录上报告缺字段，兼容检查产生 4 条警告。保留 `format.strict` 和 `format.problems`。具体匹配条件见 [API 速查](api-quickref.md)。
 - 退出 1 时，`pcb_stack_review` 表示物理层叠不符，逐项报告 `stack_differences` 并检查格式结果。`pcb_format_review` 表示格式待复核。即使 `sync_verified` 为真，仍须报告 `format.problems`、保留副本并暂停布局。禁止手改源文件消除提示。
 - 退出 2 时报告错误和保留目录。已有副本拒绝覆盖，失败写入不得重放。上游变更后按当前版本重新核对依赖。
 

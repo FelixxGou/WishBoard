@@ -760,6 +760,7 @@ class Project:
         if ("inner_layers" in board_rules or "impedance" in board_rules or board_rules["copper_layers"] > 4
                 or "routing_layer_ids" in report.get("rules", {})
                 or "differential_pairs" in report.get("rules", {}) or report.get("pair_measurements")
+                or "reference_check" in report.get("rules", {}) or "reference_reopened" in report
                 or "plane_inset_mm" in report.get("rules", {}) or report.get("planes")
                 or report.get("planned_mil", {}).get("planes")):
             import pcb_route

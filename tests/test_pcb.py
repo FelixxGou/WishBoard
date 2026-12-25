@@ -63,7 +63,17 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(report["strict"]["problems"], self.strict["problems"])
         self.assertEqual(report["problems"], self.compat["problems"])
 
+    def test_140_only_accepts_matching_four_native_records(self):
+        self.path.write_text("\n".join(self.lines).replace("4.1.128", "4.1.140"), encoding="utf-8")
+        self.assertFalse(self.check("4.1.128")["ok"])
+        report = self.check("4.1.140", calls=2)
+        self.assertEqual(report["mode"], "editor_4.1.140")
+        self.assertFalse(report["strict"]["ok"])
+        self.strict["summary"]["error"] = 5
+        self.assertFalse(self.check("4.1.140")["ok"])
+
     def test_reject_wrong_editor_or_file_version(self):
+        self.assertFalse(self.check("4.1.140")["ok"])
         self.assertFalse(self.check("4.1.129")["ok"])
         self.path.write_text("\n".join(self.lines).replace("4.1.128", "4.1.127"), encoding="utf-8")
         self.assertFalse(self.check()["ok"])
@@ -328,7 +338,7 @@ class PcbTests(unittest.TestCase):
         self.assertEqual((report["components"], report["nets"], report["pads"], report["nc"]), (11, 7, 80, 37))
         self.assertEqual(report["status"], "pcb_initialized")
         self.assertEqual(report["format"]["summary"]["error"], 0)
-        if report["format"]["mode"] == "editor_4.1.128":
+        if report["format"]["mode"] in ("editor_4.1.128", "editor_4.1.140"):
             self.assertEqual(report["format"]["strict"]["summary"]["error"], 4)
             self.assertEqual(report["format"]["summary"]["warning"], 4)
         folder = (case.root / report["path"]).parent

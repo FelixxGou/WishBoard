@@ -46,7 +46,10 @@ def pair_settings(rules, board, widths):
     planes = {p["net"] for p in pcb.stack_plan(board) if p["net"]}
     for pair in pairs:
         check_fields(pair, {"nets", "gap_mm", "max_skew_mm", "layer_id"}, "differential pair",
-                     {"min_coupled_mm"})
+                     {"min_coupled_mm", "max_fanout_mm", "max_detour_mm", "max_tuning_mm"})
+        for field in ("max_detour_mm", "max_tuning_mm", "max_fanout_mm"):
+            if field in pair and not positive(pair[field]):
+                raise ValueError(f"{field} must be positive")
         if "min_coupled_mm" in pair and not positive(pair["min_coupled_mm"]):
             raise ValueError("min_coupled_mm must be positive")
         names = pair["nets"]
@@ -78,7 +81,7 @@ def settings(rules, board, nets):
     if "impedance" in board and not rules.get("differential_pairs"):
         raise ValueError("Controlled impedance requires explicit differential routing")
     check_fields(rules, {"grid_mm", "clearance_mm", "edge_mm", "classes", "via_mm"},
-                 "routing", {"keepouts_mm", "plane_inset_mm", "routing_layer_ids", "differential_pairs"})
+                 "routing", {"keepouts_mm", "plane_inset_mm", "routing_layer_ids", "differential_pairs", "reference_check"})
     grid, gap, edge = (rules[k] for k in ("grid_mm", "clearance_mm", "edge_mm"))
     if not all(positive(v) for v in (grid, gap, edge)) or gap < board["track_gap_mm"]:
         raise ValueError("Positive grid, edge and clearance at least the PCB track gap required")
@@ -121,6 +124,7 @@ def settings(rules, board, nets):
         if not positive(inset) or inset < edge or 2 * inset + via["diameter"] >= min(w, h):
             raise ValueError("Invalid plane_inset_mm for edge clearance or via size")
     pair_settings(rules, board, widths)
+    reference_settings(rules, board, widths)
     return widths
 
 
@@ -294,7 +298,7 @@ class Grid:
                 last = direction
 
     def route_pair(self, pair):
-        """Route aligned banks through a shared straight corridor with 45-degree fanouts."""
+        """Search straight corridors before trying bounded paired offsets and tuning."""
         names, layer = pair["nets"], pair["layer_id"]
         self.obstacles(*names)
         anchors, opposite = {}, {}
@@ -351,9 +355,26 @@ class Grid:
                 spans = [sum(abs(y - (v + i*pitch)) for _, y in bank) for i, bank in enumerate(banks)]
                 return abs(spans[0] - spans[1]), abs(2*v - first - last), v
 
-            for base in heapq.nsmallest(256, range(first, last + 1), key=score):
-                if score(base)[0] * (math.sqrt(2)-1) * self.step * MIL > pair["max_skew_mm"] + 1e-9:
-                    break
+            if "max_fanout_mm" in pair:
+                def fanout(v):
+                    return max(offsets[j] + lead + math.sqrt(2)*abs(y-v-i*pitch)
+                               for i, bank in enumerate(banks) for j, (_, y) in enumerate(bank))
+
+                bases = heapq.nsmallest(256, (v for v in range(first, last + 1)
+                                            if fanout(v)*self.step*MIL <= pair["max_fanout_mm"] + 1e-9),
+                                        key=lambda v: (fanout(v), score(v)))
+            else:
+                bases = heapq.nsmallest(256, range(first, last + 1), key=score)
+            candidates = [(v, False) for v in bases]
+            if pair.get("max_detour_mm") or pair.get("max_tuning_mm"):
+                candidates.extend((v, True) for v in bases)
+            budget = 2000000
+            for base, adjust in candidates:
+                extra = score(base)[0]
+                unit = self.step * MIL
+                needs_tuning = extra * (math.sqrt(2)-1) * unit > pair["max_skew_mm"] + 1e-9
+                if needs_tuning and not (adjust and pair.get("max_tuning_mm")):
+                    continue
                 paths = []
                 lo, hi = left, right
                 for i, bank in enumerate(banks):
@@ -377,10 +398,23 @@ class Grid:
                         path.append((x, y0, z))
                         if via and u == end-offsets[1]:
                             path.append((x, y0, 1))
-                    if not self.clear_pair_path(path, opposite[order[1-i]]):
-                        break
                     paths.append(path)
                 if len(paths) != 2:
+                    continue
+                def clear(routes):
+                    return all(self.clear_pair_path(path, opposite[order[1-i]])
+                               for i, path in enumerate(routes))
+
+                if adjust:
+                    spans = [sum(abs(v - (base+i*pitch)) for _, v in bank)
+                             for i, bank in enumerate(banks)]
+                    shorter = spans.index(min(spans))
+                    paths, budget = self.adjust_pair(
+                        paths, pair, pitch, axis, lo, hi, shorter, extra if needs_tuning else 0,
+                        [opposite[n] for n in reversed(order)], budget)
+                    if not paths:
+                        continue
+                elif not clear(paths):
                     continue
                 old = self.holes.copy()
                 for net, path in zip(order, paths):
@@ -390,6 +424,108 @@ class Grid:
                     self.copper.extend((x, y, z, self.radius) for z in self.layers)
                 return
         raise ValueError(f"{names}: no aligned pair corridor meeting spacing, skew and obstacle constraints")
+
+    def adjust_pair(self, paths, pair, pitch, axis, lo, hi, shorter, extra, pads, budget):
+        """Reserve end space for tuning, then solve one or several offset windows."""
+        unit = self.step * MIL
+        stagger = math.ceil(pitch * (math.sqrt(2) - 1))
+        detour = math.floor(pair.get("max_detour_mm", 0) / unit + 1e-9)
+        tune = math.floor(pair.get("max_tuning_mm", 0) / unit + 1e-9)
+        if extra and (not tune or extra % 2 * (math.sqrt(2)-1)*unit > pair["max_skew_mm"] + 1e-9):
+            return None, budget
+        # Equal-length ramps add two diagonal steps for each grid step of depth.
+        remaining = extra // 2
+        pulses = []
+        while remaining:
+            depth = min(tune, remaining)
+            pulses.append(depth)
+            remaining -= depth
+        length = sum(2*d + 2 for d in pulses) + max(0, len(pulses)-1)*pitch
+        if hi - lo < length + 3:
+            return None, budget
+
+        def shifted(source, begin, finish, depth, sign, single=False):
+            nonlocal budget
+            budget -= 2 * len(source[0])
+            if budget < 0:
+                raise ValueError("Differential search budget exceeded. Review layout and grid")
+            result = []
+            for i, path in enumerate(source):
+                if single and i != shorter:
+                    result.append(path)
+                    continue
+                delay = 0 if single or (i == 1) == (sign > 0) else stagger
+                lane = []
+                for x, y, z in path:
+                    u = (x, y)[axis]
+                    delta = sign * max(0, min(depth, u-begin-delay, finish-delay-u))
+                    lane.append((x+delta, y, z) if axis else (x, y+delta, z))
+                result.append(lane)
+            return result
+
+        def clear(routes):
+            return all(self.clear_pair_path(path, pads[i]) for i, path in enumerate(routes))
+
+        def enough(routes):
+            longest = run = 0
+            for a, b, c, d in zip(routes[0], routes[0][1:], routes[1], routes[1][1:]):
+                if (a[2] == b[2] == c[2] == d[2] == pair["layer_id"]
+                        and a[1-axis] == b[1-axis] and c[1-axis] == d[1-axis]
+                        and abs(a[1-axis]-c[1-axis]) == pitch):
+                    run += 1
+                    longest = max(longest, run)
+                else:
+                    run = 0
+            return longest and longest*unit + 1e-9 >= pair.get("min_coupled_mm", 0)
+
+        for tail in ([False, True] if pulses else [False]):
+            left, right = lo+1, hi-1
+            routes = paths
+            cursor = right-length if tail else left
+            for depth in pulses:
+                end = cursor + 2*depth + 2
+                routes = shifted(routes, cursor, end, depth, -1 if shorter == 0 else 1, True)
+                cursor = end + pitch
+            if clear(routes) and enough(routes):
+                return routes, budget
+            if not detour:
+                continue
+            if pulses:
+                if tail:
+                    right -= length + 1
+                else:
+                    left += length + 1
+            hits = sorted({point[axis] for i, path in enumerate(routes) for point in path
+                           if point[:2] in self.blocked[point[2]]
+                           or (point[2] == 1 and point[:2] in pads[i])})
+            if not hits or hits[0] <= left or hits[-1] >= right:
+                continue
+            # Prefer a single shared offset. Split at the widest clear gaps if needed.
+            gaps = sorted(((b-a, (a+b)//2) for a, b in zip(hits, hits[1:])
+                           if b-a > pitch+2*stagger+2), reverse=True)
+            for count in range(min(3, len(gaps))+1):
+                cuts = sorted(mid for _, mid in gaps[:count])
+                starts = [left] + [mid + (pitch+1)//2 for mid in cuts]
+                ends = [mid - pitch//2 for mid in cuts] + [right]
+                candidate = routes
+                for begin, finish in zip(starts, ends):
+                    limit = min(detour, (finish-begin-1)//2 - stagger)
+                    for depth in range(1, limit+1):
+                        for sign in (-1, 1):
+                            trial = shifted(candidate, begin, finish, depth, sign)
+                            section = [[p for p in lane if begin <= p[axis] <= finish] for lane in trial]
+                            if clear(section):
+                                candidate = trial
+                                break
+                        else:
+                            continue
+                        break
+                    else:
+                        break
+                else:
+                    if clear(candidate) and enough(candidate):
+                        return candidate, budget
+        return None, budget
 
     def clear_pair_path(self, path, other_pads):
         previous = None
@@ -519,6 +655,8 @@ for (const p of await pours.getAll()) {
     const region = await p.getCopperRegion();
     planes.push({net:p.getState_Net(), layer:p.getState_Layer(),
         outline:p.getState_ComplexPolygon().getSource(), method:p.getState_PourFillMethod(),
+        ...(typeof checkReference !== "undefined" && checkReference && region ? {regions: region.getState_PourFills().map(f =>
+            [f.fill, f.lineWidth, f.path.getSource()])} : {}),
         islands:p.getState_PreserveSilos(), fills:region && region.getState_Layer() === p.getState_Layer()
             && region.getState_PourPrimitiveId() === p.getState_PrimitiveId()
             ? region.getState_PourFills().length : 0});
@@ -550,6 +688,29 @@ def edges(tracks, step):
             result[(net, layer, round(width, 4), *sorted(((ax, ay), nxt)))] += 1
             ax, ay = nxt
     return result
+
+
+def check_bend_spacing(lanes, axis, pitch):
+    """Minimum distance from vertices to the other lane's unit grid segments."""
+    # At a turn the nearest edge can be offset along the primary axis.
+    cross = 1 - axis
+    for lane, other in (lanes, lanes[::-1]):
+        points = [edge[0] for edge in other] + [other[-1][1]]
+        for index, point in enumerate([edge[0] for edge in lane] + [lane[-1][1]]):
+            if abs(point[cross] - points[index][cross]) >= pitch * math.sqrt(2):
+                continue
+            for direction in (-1, 1):
+                j = index
+                while 0 <= j + direction < len(points) and abs(j - index) < pitch:
+                    a, b = points[j], points[j + direction]
+                    u, v = a[axis] - point[axis], a[cross] - point[cross]
+                    dy = b[cross] - a[cross]
+                    if u*u + v*v < pitch*pitch:
+                        raise ValueError("Differential bend violates minimum clearance")
+                    # For integer points a diagonal's only interior projection is its midpoint.
+                    if dy and (2*u+direction)**2 + (2*v+dy)**2 < 4*pitch*pitch:
+                        raise ValueError("Differential bend violates minimum clearance")
+                    j += direction
 
 
 def pair_report(copper, rules):
@@ -598,16 +759,248 @@ def pair_report(copper, rules):
                 raise ValueError("Pair polarity, layer or clearance mismatch")
             if z == layer and p[cross] == q[cross] and a[cross] == b[cross] and abs(p[cross]-a[cross]) == pitch:
                 coupled.append(i)
-        if (not coupled or coupled[-1] - coupled[0] + 1 != len(coupled)
-                or len(coupled) * step + 1e-9 < pair.get("min_coupled_mm", 0)):
+        runs = []
+        for i in coupled:
+            if not runs or runs[-1][1] != i:
+                runs.append([i, i+1])
+            else:
+                runs[-1][1] += 1
+        longest = max((end-start for start, end in runs), default=0)
+        segmented = "max_detour_mm" in pair or "max_tuning_mm" in pair
+        if (not coupled or (len(runs) > 1 and not segmented)
+                or longest * step + 1e-9 < pair.get("min_coupled_mm", 0)):
             raise ValueError("No continuous coupled trunk at the requested gap")
+        if segmented:
+            check_bend_spacing(lanes, axis, pitch)
+            home = [lane[coupled[0]][0][cross] for lane in lanes]
+            excursions = [0, 0]
+            active = []
+            detours = tunes = 0
+            for i in range(coupled[0], coupled[-1]+1):
+                delta = [lane[i][0][cross]-v for lane, v in zip(lanes, home)]
+                if any(delta):
+                    active.append(delta)
+                elif active:
+                    depths = [max(map(abs, values)) for values in zip(*active)]
+                    excursions = list(map(max, excursions, depths))
+                    if min(depths):
+                        detours += 1
+                        if (depths[0] != depths[1] or detours > 4
+                                or max(depths)*step > pair.get("max_detour_mm", 0)+1e-9
+                                or any(a*b < 0 for a, b in active)):
+                            raise ValueError("Differential detour outside configured limit")
+                    else:
+                        tunes += 1
+                        if max(depths)*step > pair.get("max_tuning_mm", 0)+1e-9:
+                            raise ValueError("Differential tuning outside configured limit")
+                    active = []
+            if active:
+                raise ValueError("Differential offset did not return to the original corridor")
         coupled_mm = len(coupled) * step
         reports.append(dict(nets=names, layer_id=layer, width_mm=width,
                             gap_mm=round(pitch * step - width, 9), coupled_mm=round(coupled_mm, 9),
                             uncoupled_mm=[round(v - coupled_mm, 9) for v in lengths],
                             lengths_mm=[round(v, 9) for v in lengths], skew_mm=round(skew, 9),
                             vias_per_net=len(stations[0])))
+        if "max_fanout_mm" in pair:
+            longest_end = max(math.fsum(math.dist(p, q) for p, q, _ in part)*step
+                              for lane in lanes for part in (lane[:coupled[0]], lane[coupled[-1]+1:]))
+            if longest_end > pair["max_fanout_mm"] + 1e-9:
+                raise ValueError("Differential fanout exceeds max_fanout_mm")
+            reports[-1]["longest_fanout_mm"] = round(longest_end, 9)
+        if segmented:
+            reports[-1].update(longest_coupled_mm=round(longest*step, 9), coupled_sections=len(runs),
+                               offsets_mm=[round(v*step, 9) for v in excursions])
+            if detours + tunes > 1:
+                reports[-1].update(detour_count=detours, tuning_count=tunes)
     return reports
+
+
+def reference_settings(rules, board, widths):
+    if "reference_check" not in rules:
+        return
+    cfg = rules["reference_check"]
+    check_fields(cfg, {"nets", "ground_net", "margin_mm", "max_return_via_mm"}, "reference_check")
+    stack = pcb.stack_plan(board)
+    plane_nets = {p["net"] for p in stack if p["net"]}
+    names = cfg["nets"]
+    if ("plane_inset_mm" not in rules or not isinstance(names, list) or not names
+            or any(not isinstance(n, str) or n not in widths or n in plane_nets for n in names)
+            or len(set(names)) != len(names)
+            or not any(p["role"] == "ground_reference" and p["net"] == cfg["ground_net"] for p in stack)
+            or not positive(cfg["max_return_via_mm"]) or not place.number(cfg["margin_mm"])
+            or cfg["margin_mm"] < 0):
+        raise ValueError("reference_check requires poured ground, unique signal nets and valid mm limits")
+    for pair in rules.get("differential_pairs", []):
+        if len(set(names).intersection(pair["nets"])) == 1:
+            raise ValueError("reference_check must include both differential nets")
+
+
+def point_distance(p, a, b):
+    dx, dy = b[0]-a[0], b[1]-a[1]
+    t = ((p[0]-a[0])*dx + (p[1]-a[1])*dy) / (dx*dx + dy*dy or 1)
+    t = min(1, max(0, t))
+    return math.dist(p, (a[0]+t*dx, a[1]+t*dy))
+
+
+def edge_distance(a, b, c, d):
+    def crosses(p, q, u, v):
+        def side(r):
+            return (q[0]-p[0])*(r[1]-p[1]) - (q[1]-p[1])*(r[0]-p[0])
+        return side(u)*side(v) < 0
+
+    if crosses(a, b, c, d) and crosses(c, d, a, b):
+        return 0
+    return min(point_distance(a, c, d), point_distance(b, c, d),
+               point_distance(c, a, b), point_distance(d, a, b))
+
+
+def ring_test(ring, a, b, radius):
+    """Return inside/outside, or None when the swept trace touches a boundary."""
+    if isinstance(ring, tuple):
+        center, r = ring
+        if point_distance(center, a, b) > r + radius:
+            return False
+        if max(math.dist(a, center), math.dist(b, center)) + radius < r:
+            return True
+        return None
+    inside = False
+    for c, d in zip(ring, ring[1:] + ring[:1]):
+        if edge_distance(a, b, c, d) <= radius:
+            return None
+        if (c[1] > a[1]) != (d[1] > a[1]):
+            if a[0] < c[0] + (d[0]-c[0])*(a[1]-c[1])/(d[1]-c[1]):
+                inside = not inside
+    return inside
+
+
+def polygon_ring(path):
+    if not isinstance(path, list) or not path:
+        raise ValueError("Missing reference polygon")
+    if path[0] == "R" and len(path) == 7 and path[5:] == [0, 0]:
+        x, y, w, h = path[1:5]
+        if all(place.number(v) for v in path[1:]) and w > 0 and h > 0:
+            return [(x, y), (x+w, y), (x+w, y-h), (x, y-h)]
+    if (path[0] == "CIRCLE" and len(path) == 4 and all(place.number(v) for v in path[1:])
+            and path[3] > 0):
+        return ((path[1], path[2]), path[3])
+    if (len(path) == 10 and path[2] == path[6] == "ARC" and path[3] == path[7]
+            and all(place.number(v) for v in path[:2]+path[3:6]+path[7:])
+            and abs(path[3]) == 180 and math.dist(path[:2], path[-2:]) < 1e-7
+            and math.dist(path[:2], path[4:6]) > 0):
+        center = ((path[0]+path[4])/2, (path[1]+path[5])/2)
+        return (center, math.dist(center, path[:2]))
+    if len(path) >= 7 and path[2] == "L":
+        points = []
+        i = 0
+        while i < len(path):
+            if path[i] == "L":
+                i += 1
+            if i+1 >= len(path) or not place.number(path[i]) or not place.number(path[i+1]):
+                raise ValueError("Unsupported reference polygon command")
+            points.append((path[i], path[i+1]))
+            i += 2
+        if len(set(points)) >= 3:
+            return points
+    raise ValueError("Unsupported reference fill contour. Review actual copper manually")
+
+
+def fill_regions(plane):
+    fills = plane.get("regions")
+    if not isinstance(fills, list) or not fills or len(fills) != plane["fills"]:
+        raise ValueError("Missing reference fill geometry")
+    result = []
+    for fill, width, path in fills:
+        if type(fill) is not bool or not place.number(width) or width < 0 or not path:
+            raise ValueError("Invalid reference fill")
+        rings = path if isinstance(path[0], list) else [path]
+        result.append((fill, width, [polygon_ring(r) for r in rings]))
+    if "outline" in plane:
+        # V4.1.140 returns positive board Y, but fill paths in 10 mil units.
+        # Require a unique fit to all four sides of our rectangular pour.
+        _, x, y, w, h, _, _ = plane["outline"]
+        points = [point for fill, _, rings in result if fill for ring in rings
+                  if isinstance(ring, list) for point in ring]
+        if not points:
+            raise ValueError("Reference plane has no outer polygon")
+        xs, ys = zip(*points)
+        bounds = min(xs), max(xs), min(ys), max(ys)
+        scales = [s for s in (1, 10) if all(abs(a*s-b) <= 5
+                  for a, b in zip(bounds, (x, x+w, y-h, y)))]
+        if len(scales) != 1:
+            raise ValueError("Reference fill units or extent inconsistent with pour outline")
+        scale, = scales
+
+        def scaled(ring):
+            if isinstance(ring, tuple):
+                (u, v), radius = ring
+                return ((u*scale, v*scale), radius*scale)
+            return [(u*scale, v*scale) for u, v in ring]
+
+        return [(fill, width*scale, [scaled(r) for r in rings]) for fill, width, rings in result]
+    return result
+
+
+def covered(regions, a, b, radius):
+    copper = False
+    for fill, width, rings in regions:
+        hits = [ring_test(r, a, b, radius + width/2) for r in rings]
+        if None in hits:
+            return False
+        if sum(hits) % 2:
+            if not fill:
+                return False
+            copper = True
+    return copper
+
+
+def reference_report(board, rules, planned, actual=None):
+    """Screen routed centerlines and widths against adjacent copper in mil."""
+    cfg = rules["reference_check"]
+    stack = pcb.stack_plan(board)
+    ground = cfg["ground_net"]
+    planes = {p["layer"]: p for p in (planned["planes"] if actual is None else actual)}
+    regions = {}
+    for z, plane in planes.items():
+        if plane["net"] != ground:
+            continue
+        if actual is None:
+            regions[z] = [(True, 0, [polygon_ring(plane["outline"])])]
+        else:
+            regions[z] = fill_regions(plane)
+    findings, checked, returns = [], [], []
+    for net in cfg["nets"]:
+        rows = [row for row in planned["tracks"] if row[0] == net]
+        if not rows:
+            raise ValueError(f"No reference_check tracks for {net}")
+        for layer in sorted({row[1] for row in rows}):
+            index = next(i for i, p in enumerate(stack) if p["layer_id"] == layer)
+            adjacent = [p["layer_id"] for i, p in enumerate(stack)
+                        if abs(index-i) == 1 and p["layer_id"] in regions]
+            if not adjacent:
+                findings.append(dict(net=net, layer=layer, reason="no_adjacent_ground"))
+                continue
+            for z in adjacent:
+                checked.append(dict(net=net, layer=layer, reference_id=z))
+                for _, k, width, x, y, u, v in rows:
+                    if k != layer:
+                        continue
+                    radius = width/2 + cfg["margin_mm"]/MIL
+                    if not covered(regions[z], (x, y), (u, v), radius):
+                        findings.append(dict(net=net, layer=layer, reference_id=z,
+                                             segment_mil=[x, y, u, v], reason="reference_gap"))
+        for name, x, y, *_ in planned["vias"]:
+            if name != net:
+                continue
+            nearest = min((math.hypot(x-u, y-v)*MIL for n, u, v, _, diameter in planned["vias"]
+                           if n == ground and all(covered(area, (u, v), (u, v), diameter/2)
+                                                  for area in regions.values())), default=None)
+            via = dict(net=net, via_mil=[x, y], nearest_ground_mm=nearest)
+            returns.append(via)
+            if nearest is None or nearest > cfg["max_return_via_mm"] + 1e-9:
+                findings.append(dict(via, reason="missing_nearby_ground_via"))
+    return dict(source="outline" if actual is None else "pour_fills", ok=not findings,
+                checked=checked, transitions=returns, findings=findings)
 
 
 def verify_planes(actual, expected):
@@ -636,6 +1029,14 @@ def verify_layer_receipt(report, board):
     if planned.get("planes", []) != expected:
         raise ValueError("Plane evidence differs from registered board or routing rules")
     verify_planes(report.get("planes", []), expected)
+    if "reference_check" in rules:
+        preview = reference_report(board, rules, planned)
+        final = reference_report(board, rules, planned, report["planes"])
+        if (not preview["ok"] or not final["ok"] or report.get("reference_preview") != preview
+                or report.get("reference_reopened") != final or report.get("reference_written") != final):
+            raise ValueError("Reference plane evidence failed or changed")
+    elif any(k in report for k in ("reference_preview", "reference_written", "reference_reopened")):
+        raise ValueError("Missing reference_check rules")
     for p in expected:
         _, left, top, w, h, _, _ = p["outline"]
         if not any(net == p["net"] and min(x - left, left + w - x, top - y, y - top + h) >= diameter / 2
@@ -740,12 +1141,20 @@ def run(args):
               "pair_measurements": measurements,
               "baseline_drc": snapshot["report"], "initial_ratlines": snapshot["rats"]["total"],
               "pcb_complete": False}
+    if "reference_check" in rules:
+        preview = reference_report(board, rules, routing)
+        result["reference_preview"] = preview
+        if not preview["ok"]:
+            result.update(ok=False, status="pcb_reference_review")
+            return result
     if args.plan_only:
         return result
     target.mkdir()
     args.created = target.name
     path = verified_copy(source, target, layout)
     code = f"const routing = {json.dumps(routing, allow_nan=False)};\n" + CANVAS
+    if "reference_check" in rules:
+        code = "const checkReference = true;\n" + code
     written, reopened = place.canvas_sessions(exe, path, groups, args.timeout, code)
     for state in (written, reopened):
         verify(state)
@@ -763,6 +1172,10 @@ def run(args):
     with export.open("x", encoding="utf-8") as stream:
         stream.write(reopened["netlist"])
     ok = checks(reopened) and fmt["ok"]
+    if "reference_check" in rules:
+        result["reference_written"], result["reference_reopened"] = [
+            reference_report(board, rules, routing, state["planes"]) for state in (written, reopened)]
+        ok = ok and result["reference_written"]["ok"] and result["reference_reopened"]["ok"]
     files = [path, output, export, *target.rglob("*.esch2")]
     receipt = target / "wishboard-pcb-routing.json"
     result.update(ok=ok, status="pcb_routing_verified" if ok else "pcb_routing_review",

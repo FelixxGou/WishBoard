@@ -449,8 +449,8 @@ def verify_board(result, rules, outline, spec, expected, *, reopened, allow_stac
         raise ValueError(f"Missing components {sorted(refs - seen)} or pads {sorted(nets.keys() - pads.keys())}")
 
 
-def native_metadata_only(path, report, uuid):
-    """Recognize the exact editor-generated 4.1.128 metadata omissions."""
+def native_metadata_only(path, report, uuid, version):
+    """Recognize only the tested editor's four metadata omissions."""
     expected = {
         ("PREFERENCE", "PREFERENCE", "preferenceConfig"),
         ("PRIMITIVE", '["PRIMITIVE","DRC",0]', "display"),
@@ -477,7 +477,7 @@ def native_metadata_only(path, report, uuid):
 
     head, meta = record(doc["startLine"])
     if (head["type"] != "DOCHEAD" or meta["docType"] != "PCB" or meta["uuid"] != uuid
-            or meta["editVersion"] != "4.1.128"):
+            or meta["editVersion"] != version):
         return False
     for p in errors:
         if (p["code"] != "SCHEMA_REQUIRED" or p["docType"] != "PCB"
@@ -504,14 +504,15 @@ def validate_format(exe, path, timeout, uuid, version):
     result["mode"] = "strict"
     result["ok"] = (strict["ok"] and strict["summary"]["error"] == 0
                     and not any(p["severity"] == "error" for p in strict["problems"]))
-    if not strict["ok"] and version == "4.1.128" and native_metadata_only(path, strict, uuid):
+    if (not strict["ok"] and version in ("4.1.128", "4.1.140")
+            and native_metadata_only(path, strict, uuid, version)):
         # --lenient is global. Require the same four diagnostics, changed only in severity.
         second = probe.run_cli(exe, [*command, "--lenient", "true"], timeout)
         warnings = [dict(p, severity="warning") if p["severity"] == "error" else p
                     for p in strict["problems"]]
         if (second["ok"] is True and second["summary"] == dict(strict["summary"], error=0, warning=4)
                 and second["problems"] == warnings and second["docs"] == strict["docs"]):
-            result = {"ok": True, "mode": "editor_4.1.128", "strict": result,
+            result = {"ok": True, "mode": "editor_" + version, "strict": result,
                       "summary": second["summary"], "problems": warnings}
     if checksum(path) != digest:
         raise ValueError("PCB changed during format validation")
