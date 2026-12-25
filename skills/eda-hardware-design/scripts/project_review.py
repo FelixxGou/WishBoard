@@ -39,6 +39,10 @@ def fields(items):
 
 def sections(data, impact=None):
     """Build ordered sections shared by the desktop window and the archived review."""
+    if "delivery_sections" in data:
+        for heading, rows in data["delivery_sections"]:
+            yield heading, rows
+        return
     if "requirements" in data:
         yield "项目目标", [("目标", data["goal"])]
         for item in data["requirements"]:

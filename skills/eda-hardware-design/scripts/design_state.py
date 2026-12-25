@@ -212,7 +212,7 @@ class Project:
         stages = STEPS[STEPS.index(step):]
         if "schematic" in stages:
             stages += ("erc",)
-        for key in (*stages, "candidate", *sorted(tasks)):
+        for key in (*stages, "candidate", "delivery", *sorted(tasks)):
             if key in self.current:
                 self.state["stale"].append({"stage": key, **self.current.pop(key)})
 
@@ -288,8 +288,17 @@ class Project:
             plan = self.read("plan")
             if plan["board_flow"] and self.read("bom")["grade"] != "production":
                 state["next"] = "production_bom"
+            elif "delivery" in self.current:
+                state["next"] = "signoff"
             elif {row["id"] for row in plan["tasks"]} - self.completed():
                 state["next"] = "review_remaining_tasks"
+                flow = plan["board_flow"] or {}
+                if flow and self.current["pcb"]["path"].startswith("pcb-routed-r") and (
+                        {row["id"] for row in plan["tasks"]} - self.completed() == {flow["fabrication"]}):
+                    state["next"] = "fabricate"
+            elif plan["board_flow"] and "decision" in self.current.get(
+                    "task/" + plan["board_flow"]["fabrication"], {}):
+                state["next"] = "delivered"
         if not {"proposal", "plan_proposal", "candidate"} & self.current.keys():
             state["next"] = self.erc_pending() or state["next"]
         state["progress"] = (self.directory / "progress.md").relative_to(self.root).as_posix()
@@ -584,7 +593,7 @@ class Project:
                         self.invalidate("schematic")
                     if flow and old.get("grade") == "production" and result["grade"] == "production":
                         affected = self.dependent_tasks({flow["fabrication"]})
-                        for key in sorted(affected & self.current.keys()):
+                        for key in sorted((affected | {"delivery"}) & self.current.keys()):
                             self.state["stale"].append({"stage": key, **self.current.pop(key)})
             bom.write_csv(folder / "bom.csv", result)
         dump(folder / "bom.json", result)
@@ -758,6 +767,8 @@ class Project:
             raise ValueError("Review PCB routing, DRC and connections before registration")
         board_rules = self.read("task/" + flow["rules"])
         if ("inner_layers" in board_rules or "impedance" in board_rules or board_rules["copper_layers"] > 4
+                or "engine" in report.get("rules", {}) or "native_evidence" in report
+                or "native" in report.get("planned_mil", {})
                 or "routing_layer_ids" in report.get("rules", {})
                 or "differential_pairs" in report.get("rules", {}) or report.get("pair_measurements")
                 or "reference_check" in report.get("rules", {}) or "reference_reopened" in report
@@ -778,6 +789,8 @@ class Project:
             if task == flow.get("fabrication") and ("pcb" not in self.current or
                                                     self.read("bom")["grade"] != "production"):
                 raise ValueError("Register the reviewed PCB and production BOM before fabrication")
+            if task == flow.get("fabrication") and self.current["pcb"]["path"].startswith("pcb-routed-r"):
+                raise ValueError("Use fabrication.py export and interactive signoff for routed projects")
             if task == flow.get("schematic_check") and self.read("bom")["grade"] not in ("schematic", "production"):
                 raise ValueError("Verify the schematic BOM against the netlist before recording schematic checks")
             if task in self.completed() or task in {flow.get(k) for k in ("bom", "pinout", "schematic")}:
@@ -824,8 +837,20 @@ class Project:
         if directory.startswith("pcb-layout-r") and directory.removeprefix("pcb-layout-r").isdigit():
             pages = self.layout_files(relative, task, flow)
         if directory.startswith("pcb-routed-r") and directory.removeprefix("pcb-routed-r").isdigit():
-            pages = self.routing_files(relative, task, flow)
+            if step == "pcb" and not task and flow:
+                key = "task/" + flow["routing"]
+                routed = self.read(key)
+                if (relative != routed["path"] or relative not in self.current[key]["files"]
+                        or routed["status"] != "pcb_routing_verified"):
+                    raise ValueError("Register the project from the reviewed routing receipt")
+            else:
+                pages = self.routing_files(relative, task, flow)
         if not task:
+            if step == "pcb" and flow:
+                routing = self.current.get("task/" + flow["routing"], {})
+                if routing.get("path", "").startswith("pcb-routed-r") and relative != self.read(
+                        "task/" + flow["routing"])["path"]:
+                    raise ValueError("Use the current routed PCB project")
             if path.suffix.lower() not in {".eprj", ".eprj2", ".eprj3",
                                            ".esch2" if step == "schematic" else ".epcb2"}:
                 raise ValueError("Use a saved EasyEDA Pro project or matching document file")

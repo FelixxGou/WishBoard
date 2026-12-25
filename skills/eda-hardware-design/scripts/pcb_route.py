@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Route a registered PCB layout locally with grid A* and verify a separate desktop copy."""
+"""Route a registered PCB layout locally or with explicit EDA routing with grid A* and verify a separate desktop copy."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -81,7 +81,8 @@ def settings(rules, board, nets):
     if "impedance" in board and not rules.get("differential_pairs"):
         raise ValueError("Controlled impedance requires explicit differential routing")
     check_fields(rules, {"grid_mm", "clearance_mm", "edge_mm", "classes", "via_mm"},
-                 "routing", {"keepouts_mm", "plane_inset_mm", "routing_layer_ids", "differential_pairs", "reference_check"})
+                 "routing", {"keepouts_mm", "plane_inset_mm", "routing_layer_ids", "differential_pairs", "reference_check",
+                             "engine", "local_nets"})
     grid, gap, edge = (rules[k] for k in ("grid_mm", "clearance_mm", "edge_mm"))
     if not all(positive(v) for v in (grid, gap, edge)) or gap < board["track_gap_mm"]:
         raise ValueError("Positive grid, edge and clearance at least the PCB track gap required")
@@ -125,6 +126,7 @@ def settings(rules, board, nets):
             raise ValueError("Invalid plane_inset_mm for edge clearance or via size")
     pair_settings(rules, board, widths)
     reference_settings(rules, board, widths)
+    native_options(board, rules, widths)
     return widths
 
 
@@ -589,21 +591,101 @@ class Grid:
                 self.copper.append((x, y, z, self.radius))
 
 
+def native_options(board, rules, widths):
+    engine = rules.get("engine", "local")
+    if engine not in ("local", "native", "hybrid"):
+        raise ValueError("engine must be local, native or hybrid")
+    if engine != "hybrid" and "local_nets" in rules:
+        raise ValueError("local_nets requires hybrid routing")
+    if engine == "local":
+        return None
+    local = rules.get("local_nets", [])
+    if (not isinstance(local, list) or any(not isinstance(n, str) or n not in widths for n in local)
+            or len(set(local)) != len(local) or len(local) == len(widths)
+            or (engine == "hybrid" and not local)):
+        raise ValueError("Hybrid needs a unique nonempty local_nets subset and remaining native nets")
+    protected = {n for pair in rules.get("differential_pairs", []) for n in pair["nets"]}
+    protected.update(p["net"] for p in plane_plan(board, rules))
+    protected.update(rules.get("reference_check", {}).get("nets", []))
+    if not protected.issubset(local):
+        raise ValueError("Keep differential pairs, poured nets and reference-checked signals in local_nets")
+    if rules.get("keepouts_mm") or board.get("edge_notches_mm"):
+        raise ValueError("Native routing cannot enforce custom keepouts or notches. Use local")
+    nets = [n for n in widths if n not in local]
+    if (any(abs(widths[n]*MIL-board["track_mm"]["preferred"]) > 1e-9 for n in nets)
+            or rules["clearance_mm"] != board["track_gap_mm"]):
+        raise ValueError("Native nets require registered preferred track width and board clearance")
+    return dict(RoutingNets=nets, layers=routing_layers(board, rules), existingPrimitiveMode="keep",
+                optimization=0)
+
+
+def native_geometry(board, rules, planned, state):
+    """Protect grid copper separately. EDA uses floating-point, off-grid coordinates."""
+    names = set(planned["native"]["RoutingNets"])
+    local = {k: [v for v in state[k] if v[0] not in names] for k in ("tracks", "vias")}
+    verify_copper(dict(local, planes=state.get("planes", [])), planned, rules["grid_mm"]/MIL)
+    tracks, vias = [], []
+    w, h = board["width_mm"]/MIL, board["height_mm"]/MIL
+
+    def inside(x, y, diameter):
+        return min(x, y, w-x, h-y) + 0.00011 >= rules["edge_mm"]/MIL + diameter/2
+
+    for net, z, width, x, y, u, v in state["tracks"]:
+        if net not in names:
+            continue
+        if (type(z) is not int or z not in planned["native"]["layers"]
+                or not all(place.number(c) for c in (width, x, y, u, v))
+                or abs(width-board["track_mm"]["preferred"]/MIL) > 0.00011
+                or (x, y) == (u, v) or not inside(x, y, width) or not inside(u, v, width)):
+            raise ValueError(f"{net}: native track violates layer, width or edge constraints")
+        a, b = sorted(((x, y), (u, v)))
+        tracks.append([net, z, width, *a, *b])
+    via = rules["via_mm"]
+    for net, x, y, hole, diameter in state["vias"]:
+        if net not in names:
+            continue
+        if (not via or not all(place.number(c) for c in (x, y, hole, diameter))
+                or not inside(x, y, diameter) or abs(hole-via["hole"]/MIL) > 0.051
+                or abs(diameter-via["diameter"]/MIL) > 0.051):
+            raise ValueError(f"{net}: native via violates routing constraints")
+        vias.append([net, x, y, hole, diameter])
+    return dict(tracks=sorted(tracks), vias=sorted(vias))
+
+
+def native_evidence(board, rules, planned, written, reopened):
+    job = written.get("nativeJob") or {}
+    if (not isinstance(job.get("jobId"), str) or not job["jobId"] or job.get("state") != "completed"
+            or job.get("error") or job.get("partial")):
+        raise ValueError("Native routing did not complete")
+    before, after = [native_geometry(board, rules, planned, state) for state in (written, reopened)]
+    for key in before:
+        a, b = before[key], after[key]
+        if len(a) != len(b) or any(t[0] != u[0] or any(abs(x-y) > 0.00011 for x, y in zip(t[1:], u[1:]))
+                                   for t, u in zip(a, b)):
+            raise ValueError("Native copper changed on reopen")
+    return dict(job=job, written=before, reopened=after,
+                missing_nets=sorted(set(planned["native"]["RoutingNets"])-{t[0] for t in after["tracks"]}))
+
+
 def plan(board, rules, spec, rows):
     widths = settings(rules, board, spec[1])
+    native = native_options(board, rules, widths)
     grid = Grid(board, rules, pad_boxes(rows, spec[2]), widths)
     for pair in rules.get("differential_pairs", []):
         grid.route_pair(pair)
     for net in widths:
-        if net in grid.remaining:
+        if net in grid.remaining and (not native or net not in native["RoutingNets"]):
             grid.route(net)
     result = {"tracks": grid.tracks, "vias": grid.vias}
+    if native:
+        result["native"] = native
     if grid.planes:
         result["planes"] = grid.planes
     return result
 
 
 WRITE = """
+let nativeJob;
 const pours = eda.pcb_PrimitivePour;
 const copperLayer = l => {
     const layer = l.getState_Layer();
@@ -621,6 +703,38 @@ if (write) {
         if (!await eda.pcb_PrimitiveLine.create(net,layer,x1,y1,x2,y2,width))
             throw new Error("Track creation failed on " + net);
     }
+"""
+NATIVE_JOB = """
+    if (routing.native) {
+        await active(id);
+        if (end - Date.now() < 15000) throw new Error("Insufficient time for native routing");
+        const {jobId} = await pcb.startAutoRouting(routing.native);
+        if (!jobId) throw new Error("Missing native routing job ID");
+        let terminal = false;
+        try {
+            while (Date.now() < end - 10000) {
+                const status = await pcb.getAutoJobStatus(jobId);
+                if (!status || status.jobId !== jobId) throw new Error("Unknown routing job " + jobId);
+                if (status.state === "completed" && !status.error && !status.partial) {
+                    terminal = true;
+                    nativeJob = status;
+                    break;
+                }
+                if (!["queued","running"].includes(status.state)) {
+                    terminal = true;
+                    throw new Error("Native routing failed: " + JSON.stringify(status));
+                }
+                await new Promise(resolve => setTimeout(resolve, 250));
+            }
+            if (!nativeJob) throw new Error("Native routing timeout " + jobId);
+        } finally {
+            if (!terminal && !await pcb.cancelAutoJob(jobId))
+                throw new Error("Native routing cancellation unconfirmed " + jobId);
+        }
+        await active(id);
+    }
+"""
+FINISH = """
     if (routing.planes) {
         for (const {net,layer,outline} of routing.planes) {
             const polygon = eda.pcb_MathPolygon.createPolygon(outline);
@@ -666,9 +780,14 @@ const rats = await pcb.getRatlines();
 const snapshot = await (async () => {
 """ + pcb.READ_BOARD + """
 })();
-return {...snapshot, geometry, pads, tracks, vias, planes, report, rats};
+return {...snapshot, nativeJob, geometry, pads, tracks, vias, planes, report, rats};
 """
-CANVAS = place.CANVAS_CODE + pcb.OPEN_BOARD + WRITE + placement.MEASURE + INSPECT
+def canvas(native=False):
+    return (place.CANVAS_CODE + pcb.OPEN_BOARD + WRITE + (NATIVE_JOB if native else "")
+            + FINISH + placement.MEASURE + INSPECT)
+
+
+CANVAS = canvas()
 
 
 def edges(tracks, step):
@@ -1017,13 +1136,36 @@ def verify_planes(actual, expected):
 def verify_layer_receipt(report, board):
     rules, planned = report["rules"], report["planned_mil"]
     nets = {t[0] for t in planned["tracks"]}
-    settings(rules, board, nets)
+    native = planned.get("native")
+    native_vias = 0
+    if native:
+        if nets.intersection(native["RoutingNets"]) or any(v[0] not in nets for v in planned["vias"]):
+            raise ValueError("Native and local copper overlap")
+        nets.update(native["RoutingNets"])
+    widths = settings(rules, board, nets)
+    if native != native_options(board, rules, widths) or ("native" in planned and not native):
+        raise ValueError("Native routing scope changed")
+    if native:
+        evidence = report["native_evidence"]
+
+        def combined(key):
+            return dict(planes=report.get("planes", []), nativeJob=evidence["job"],
+                        **{k: planned[k]+evidence[key][k] for k in ("tracks", "vias")})
+
+        actual = native_evidence(board, rules, planned, combined("written"), combined("reopened"))
+        native_vias = len(actual["reopened"]["vias"])
+        count = len(actual["reopened"]["tracks"])
+        if (actual != evidence or actual["missing_nets"]
+                or (report["track_count"] <= count if planned["tracks"] else report["track_count"] != count)):
+            raise ValueError("Invalid native routing evidence")
+    elif "native_evidence" in report:
+        raise ValueError("Unexpected native routing evidence")
     if report.get("pair_measurements", []) != pair_report(planned, rules):
         raise ValueError("Differential pair receipt differs from planned geometry")
     layers = routing_layers(board, rules)
     if (report["stack_plan"] != pcb.stack_plan(board) or report["routing_layer_ids"] != layers
             or any(type(t[1]) is not int or t[1] not in layers for t in planned["tracks"])
-            or report["via_count"] != len(planned["vias"])):
+            or report["via_count"] != len(planned["vias"]) + native_vias):
         raise ValueError("Routing evidence differs from registered stack, signal layers or via count")
     expected = plane_plan(board, rules)
     if planned.get("planes", []) != expected:
@@ -1092,6 +1234,8 @@ def run(args):
     source = project.file(layout["path"])
     rules = load(args.rules)
     settings(rules, board, spec[1])
+    if rules.get("engine", "local") != "local" and args.timeout <= 15:
+        raise ValueError("Native routing requires --timeout greater than 15 seconds")
     revision = project.state["revision"]
     target = project.root / f"pcb-routed-r{revision:04d}"
     if target.exists() and not args.plan_only:
@@ -1125,6 +1269,8 @@ def run(args):
     verify(snapshot)
     if snapshot["tracks"] or snapshot["vias"] or snapshot["planes"]:
         raise ValueError("Use an unrouted PCB layout without tracks, vias or pours")
+    if boundary and rules.get("engine", "local") != "local":
+        raise ValueError("Native routing cannot enforce joined footprint outlines")
     if boundary and "plane_inset_mm" in rules:
         raise ValueError("Plane pours do not support joined footprint outlines")
     features = read_features(source.parent, snapshot)
@@ -1152,7 +1298,7 @@ def run(args):
     target.mkdir()
     args.created = target.name
     path = verified_copy(source, target, layout)
-    code = f"const routing = {json.dumps(routing, allow_nan=False)};\n" + CANVAS
+    code = f"const routing = {json.dumps(routing, allow_nan=False)};\n" + canvas("native" in routing)
     if "reference_check" in rules:
         code = "const checkReference = true;\n" + code
     written, reopened = place.canvas_sessions(exe, path, groups, args.timeout, code)
@@ -1160,9 +1306,12 @@ def run(args):
         verify(state)
         if sorted(state["pads"]) != sorted(snapshot["pads"]):
             raise ValueError("Pad geometry or connectivity changed")
-        verify_copper(state, routing, rules["grid_mm"] / MIL)
+        if "native" not in routing:
+            verify_copper(state, routing, rules["grid_mm"] / MIL)
         if pair_report(state, rules) != measurements:
             raise ValueError("Differential pair readback differs from preview")
+    if "native" in routing:
+        result["native_evidence"] = native_evidence(board, rules, routing, written, reopened)
     output, = target.rglob("*.epcb2")
     if boundary:
         read_features(target, reopened)
@@ -1171,7 +1320,7 @@ def run(args):
     export = target / "routed.enet"
     with export.open("x", encoding="utf-8") as stream:
         stream.write(reopened["netlist"])
-    ok = checks(reopened) and fmt["ok"]
+    ok = checks(reopened) and fmt["ok"] and not result.get("native_evidence", {}).get("missing_nets")
     if "reference_check" in rules:
         result["reference_written"], result["reference_reopened"] = [
             reference_report(board, rules, routing, state["planes"]) for state in (written, reopened)]
@@ -1192,8 +1341,8 @@ def run(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, epilog="Exit 0: OK, 1: review findings, 2: blocked.")
     parser.add_argument("--project", type=Path, required=True, help="WishBoard project with registered PCB layout")
-    parser.add_argument("--rules", type=Path, required=True, help="Routing constraints JSON in mm")
-    parser.add_argument("--plan-only", action="store_true", help="Plan paths without writing copper")
+    parser.add_argument("--rules", type=Path, required=True, help="Routing JSON in mm. engine defaults to local, or opt into native/hybrid")
+    parser.add_argument("--plan-only", action="store_true", help="Preview local paths and native net scope without starting EDA routing")
     parser.add_argument("--eda", help="Desktop executable override")
     parser.add_argument("--timeout", type=int, default=150, help="Seconds per EDA operation")
     args = parser.parse_args(argv)

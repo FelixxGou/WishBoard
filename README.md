@@ -219,9 +219,11 @@ python skills/eda-hardware-design/scripts/pcb_layout.py --project "<项目目录
 
 Windows V4.1.128 半离线实测 60 × 40 mm 四层板，11 个顶层器件。支持固定锚点、按外框边定位、直角旋转、功能分区、矩形禁放区、板边与封装间距、按网络和就近要求选位。保存新副本后重开核对坐标、外包框、80 个焊盘与 7 个网络。预览列出封装自带板框。布局重开后检查 DRC，单列待布线的未连接项。遇到 `pcb_layout_review` 时暂停登记并核对机械图。通过检查并经人工复核后用返回的 `receipt` 登记布局任务。仅验证几何和连接，接口可用性、丝印、散热、去耦路径和装配仍需复核。
 
-## PCB 本地布线
+## PCB 布线
 
-从已复核并登记的布局副本开始。按[本地布线指南](skills/eda-hardware-design/references/pcb-routing.md)确认网络分组、走线顺序、线宽、间距、禁布区及过孔。使用 Python 3.10+ 标准库实现八方向 A*，支持顶层走线和通孔换至其他选定信号层。嘉立创 EDA 负责读取板图、按指定坐标逐段写入、保存重开和 DRC。禁止调用内置自动布线。预览也需要桌面端。
+从已复核并登记的布局副本开始。按[本地布线指南](skills/eda-hardware-design/references/pcb-routing.md)确认网络分组、走线顺序、线宽、间距、禁布区及过孔。使用 Python 3.10+ 标准库实现八方向 A*，支持顶层走线和通孔换至其他选定信号层。嘉立创 EDA 负责读取板图、按指定坐标逐段写入、保存重开和 DRC。预览也需要桌面端。
+
+默认 `engine` 为 `local`。可在布线 JSON 中指定 `"engine": "native"` 交给嘉立创，或指定 `"engine": "hybrid", "local_nets": ["N0", "N1"]` 保留所列网络的自主布线。网名仅作示例。先核对[规则限制与完整示例](skills/eda-hardware-design/references/pcb-routing.md#引擎选择)。原生作业 API 为 Beta，预览不启动作业，不预测原生路径。Windows V4.1.140 半离线四层板顶层四网样板两种模式均已重开验证，零飞线，DRC 通过。尚未对比复杂工程耗时。
 
 ```shell
 python skills/eda-hardware-design/scripts/pcb_route.py --project "<项目目录>" --rules "<布线规则路径>" --plan-only

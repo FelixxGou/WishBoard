@@ -16,9 +16,13 @@
 - 任务校验返回 `plan_sha256`，选型需沿用人工批准时的计划与指纹。已可查系统库、核对指定料、汇总单板与多套用量并生成初版 BOM。电气与封装适配仍需人工复核。生产文件导出尚未实现。
 - [PCB 初始化](skills/eda-hardware-design/references/pcb.md) 使用 board_flow.rules 登记的规则 JSON、原理图级 BOM、ERC 与当前复核证据。仅在新建的 pcb-rNNNN 副本中同步。支持矩形边框与多处板边矩形槽、2 至 32 的偶数铜层设置、默认线宽范围与走线间距。初始化目录不能用作完成证据。
 - [PCB 自动布局](skills/eda-hardware-design/references/pcb-layout.md) 从当前版本的初始化副本读取顶层器件，支持固定位置、正交朝向、分区、矩形禁放区、共享网络及就近约束。使用 `--plan-only` 预览，正式执行写入独立的 `pcb-layout-rNNNN`。预览识别封装自带板框，支持一个沉板连接器按已登记槽口定位并拼接。重开后按 DRC 对象匹配位号及焊盘。仅单列未连接项，其他违规和未支持的机械轮廓均阻塞登记。通过后人工复核，用 `complete` 和返回的 `receipt` 登记 placement。
-- [PCB 本地布线](skills/eda-hardware-design/references/pcb-routing.md) 从已登记布局读取真实焊盘，按规则顺序在 Python 内计算网格路径，逐段写入 `pcb-routed-rNNNN`。预览、写入和重开后核对路径、过孔、布局、网表、飞线和 DRC，禁止调用内置自动布线。人工复核后方可用回执登记 routing，保留独立 PCB 检查与交付签字。
+- [PCB 本地布线](skills/eda-hardware-design/references/pcb-routing.md) 从已登记布局读取真实焊盘，按规则顺序在 Python 内计算网格路径，逐段写入 `pcb-routed-rNNNN`。预览、写入和重开后核对路径、过孔、布局、网表、飞线和 DRC。默认本地计算，用户明确选择后可按[引擎选择](skills/eda-hardware-design/references/pcb-routing.md#引擎选择)启用嘉立创原生或混合模式。人工复核后方可用回执登记 routing，保留独立 PCB 检查与交付签字。
 
 ## 验证记录
+
+2026-12-25 接入嘉立创原生异步作业。Windows V4.1.140 半离线，在四层四电容样板已登记布局的独立副本上串行验证顶层布线、重开、网表、DRC 和 TASK-7 模拟登记。native 全部四网 10 段，hybrid 本地 N0、N1 加上原生 LINK、RETURN 共 12 段，两者均为 0 过孔、飞线 4 降至 0，严格格式缺字段问题保留，兼容检查各 4 警告。常规测试 193 项，174 通过，19 项桌面测试默认跳过。另用模拟作业检查超时取消、异号、失败和不重放。原生换层、复杂板性能、差分对与原生混合、真实超时取消未实机验证。
+
+复跑时在仓库外设置独立 TEMP、TMP 和 `WISHBOARD_TEST_EDA=1`，逐次运行 `python -B -m unittest discover -s tests -p test_pcb_route.py -k test_desktop_native -v` 和相同命令的 `-k test_desktop_hybrid`。本轮实测复用了隔离样板的布局基线，新增从建档开始的两个完整桌面用例尚未整套实跑。下一步在同一复杂板上对比三种模式耗时和布通质量。
 
 2026-12-25 变更记录：新增可选 `reference_check`、差分 `max_fanout_mm` 和登记复算。V4.1.140 实际填充路径的 Y 方向与通用 SVG 说明不同，坐标按四边核对比例，新增双半圆避空解析。常规 188 项，171 项通过，17 项桌面测试默认跳过。首次诊断输出干扰 JSON，随后新工程遇到未支持的双半圆。修复后对写入、重开数据分别回放，再从已登记布局的新独立副本实测预览、布线、保存、重开和 TASK-7 登记。四层板顶层 LINK 与 RETURN 在 15 层 N0 覆盖检查通过，零飞线，完整 DRC 通过。修复后未重跑从建档开始的全流程。
 

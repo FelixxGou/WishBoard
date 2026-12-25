@@ -140,6 +140,14 @@
 - `pcb_PrimitiveVia.create(net: string, x: number, y: number, holeDiameter: number, diameter: number, viaType?: EPCB_PrimitiveViaType, designRuleBlindViaName?: string | null, solderMaskExpansion?: IPCB_PrimitiveSolderMaskAndPasteMaskExpansion | null, primitiveLock?: boolean): Promise<IPCB_PrimitiveVia | undefined>`。使用前五个参数创建通孔。`pcb_PrimitiveVia.getAll()` 回读网络、坐标、孔径和外径，实测精度 0.1 mil。
 - `pcb_Document.getRatlines(options?: IPCB_RatlineQueryOptions): Promise<{items: Array<IPCB_Ratline>, nextCursor?: string, hasMore: boolean, total?: number}>` 返回飞线。默认单页 200 条，当前拒绝未完整返回的结果。`pcb_Drc.checkDetailed(options?: IPCB_DrcCheckDetailedOptions): Promise<IPCB_DrcResult>` 传 `{includeGroups:true}`。检查 state、failedItems、totalCount 和 violations。V4.1.93 起提供两接口。违规位置为 mil，明细中的 minDistance 和 clearance 为 10 mil。
 
+### 嘉立创 PCB 原生布线作业
+
+2026-12-25 对照官方参考和 Windows V4.1.140 的 `doc api` 核实。以下为 `eda.pcb_Document` 的 Beta 接口，客户端注明 V4.1.79 起提供。仅在已激活的目标 PCB 副本执行。
+
+- [startAutoRouting](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_document.startautorouting.html) 的签名为 `startAutoRouting(props?: IPCB_AutoRoutingProps): Promise<ISYS_JobHandle>`。[参数](https://prodocs.lceda.cn/cn/api/reference/pro-api.ipcb_autoroutingprops.html)使用 `RoutingNets` 指定网名数组、`layers` 指定启用的信号层、`existingPrimitiveMode: "keep"` 保留已有走线和过孔、`optimization: 0` 速度优先。禁用会忽略该网络和层范围的极速模式。
+- [getAutoJobStatus](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_document.getautojobstatus.html) 的签名为 `getAutoJobStatus(jobId: string): Promise<ISYS_JobStatus | undefined>`。轮询 queued、running，仅接受同一作业 completed 且无错误及部分提交标志。状态缺失或失败时阻塞。
+- [cancelAutoJob](https://prodocs.lceda.cn/cn/api/reference/pro-api.pcb_document.cancelautojob.html) 的签名为 `cancelAutoJob(jobId: string): Promise<boolean>`。返回 true 只表示已发起取消。取消分支未实机验证。
+
 ### PCB 内层铺铜
 
 2026-12-24 对照官方参考和 Windows V4.1.128 的 `doc api` 核实，省略 `eda.`。以下 beta 接口在半离线模式实测。

@@ -286,6 +286,62 @@ class RoutingTests(unittest.TestCase):
         self.assertIn("pcb_PrimitiveVia.create", route.CANVAS)
         self.assertNotRegex(route.CANVAS, r"(?i)autoRout|autoJob")
 
+    def test_native_scope_and_preflight(self):
+        self.rules.update(engine="native", clearance_mm=self.board["track_gap_mm"])
+        self.rules["classes"][0]["width_mm"] = self.board["track_mm"]["preferred"]
+        plan = self.route()
+        self.assertEqual(plan["tracks"], [])
+        self.assertEqual(plan["native"], dict(RoutingNets=["A"], layers=[1], optimization=0,
+                                              existingPrimitiveMode="keep"))
+        self.assertEqual(route.canvas(True).count("pcb.startAutoRouting("), 1)
+        self.assertIn("pcb.cancelAutoJob(", route.canvas(True))
+        for change in (dict(keepouts_mm=[[2, 1, 3, 4]]), dict(clearance_mm=0.2), dict(engine="auto"),
+                       dict(engine="hybrid", local_nets=["A"]), dict(local_nets=["B"])):
+            with self.assertRaises(ValueError):
+                route.settings(dict(self.rules, **change), self.board, {"A"})
+
+    def test_native_receipt_and_readback(self):
+        self.rules.update(engine="native", clearance_mm=self.board["track_gap_mm"])
+        width = self.board["track_mm"]["preferred"]
+        self.rules["classes"][0]["width_mm"] = width
+        plan = self.route()
+        job = dict(state="completed", jobId="job-1")
+        line = ["A", 1, width/route.MIL, 48.12342, 50, 78, 50]
+        state = dict(nativeJob=job, tracks=[line], vias=[])
+        reopened = dict(state, tracks=[line[:3]+[78, 50, 48.1234, 50]])
+        def evidence(written, final):
+            return route.native_evidence(self.board, self.rules, plan, written, final)
+
+        report = dict(planned_mil=plan, rules=self.rules, stack_plan=pcb.stack_plan(self.board),
+                      routing_layer_ids=[1], track_count=1, via_count=0, native_evidence=evidence(state, reopened))
+        route.verify_layer_receipt(report, self.board)
+        for job_change in (dict(state="failed"), dict(state="canceled"), dict(partial=True)):
+            with self.assertRaises(ValueError):
+                evidence(dict(state, nativeJob=dict(job, **job_change)), reopened)
+        for changed in (["A", 2]+line[2:], line[:2]+[8]+line[3:], line[:-1]+[51], ["NC"]+line[1:]):
+            with self.assertRaises(ValueError):
+                evidence(state, dict(state, tracks=[changed]))
+        missing = dict(state, tracks=[])
+        self.assertEqual(evidence(missing, missing)["missing_nets"], ["A"])
+        report["native_evidence"]["reopened"]["tracks"][0][3] += 1
+        with self.assertRaises(ValueError):
+            route.verify_layer_receipt(report, self.board)
+
+    def test_hybrid_preserves_local_pair(self):
+        self.paired_board()
+        self.rules.update(engine="hybrid", clearance_mm=self.board["track_gap_mm"], local_nets=["A", "B"])
+        self.rules["classes"].append(dict(name="other", nets=["C"], width_mm=self.board["track_mm"]["preferred"]))
+        self.rows.extend([[ref, "1", "C", x, 316, 1, ["RECT", 24, 24, 0], 0, None]
+                          for ref, x in (("J6", 48), ("J7", 408))])
+        plan = self.route()
+        self.assertEqual(plan["native"]["RoutingNets"], ["C"])
+        self.assertEqual({t[0] for t in plan["tracks"]}, {"A", "B"})
+        with self.assertRaises(ValueError):
+            route.native_geometry(self.board, self.rules, plan, dict(plan, tracks=plan["tracks"][1:]))
+        self.rules["local_nets"] = ["A"]
+        with self.assertRaisesRegex(ValueError, "differential"):
+            self.route()
+
     def test_split_and_reversed_tracks(self):
         plan = dict(tracks=[["N", 1, 7, 0, 0, 16, 16]], vias=[["N", 16, 16, 12, 24]])
         read = dict(tracks=[["N", 1, 7, 0, 0, 8, 8], ["N", 1, 7, 16, 16, 8, 8]], vias=plan["vias"])
@@ -513,7 +569,16 @@ class RoutingTests(unittest.TestCase):
     def test_desktop_pair_combined(self):
         self.desktop_board([], paired=True, detour=True, tuning=True)
 
-    def desktop_board(self, cuts, planes=False, multilayer=None, paired=False, detour=False, tuning=False):
+    @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in EDA native routing")
+    def test_desktop_native(self):
+        self.desktop_board([], engine="native")
+
+    @unittest.skipUnless(os.environ.get("WISHBOARD_TEST_EDA") == "1", "Opt-in EDA hybrid routing")
+    def test_desktop_hybrid(self):
+        self.desktop_board([], engine="hybrid")
+
+    def desktop_board(self, cuts, planes=False, multilayer=None, paired=False, detour=False, tuning=False,
+                      engine="local"):
         case = fixtures.RevisionTests()
         case.setUp()
         self.addCleanup(case.doCleanups)
@@ -536,6 +601,12 @@ class RoutingTests(unittest.TestCase):
                       "--netlist", folder / "verified.enet")
         case.cli("complete", "TASK-4", case.write("review.json", {"simulated": True}))
         board = dict(self.board, width_mm=30, height_mm=20, copper_layers=2)
+        if engine != "local":
+            board.update(copper_layers=4, inner_planes=dict(ground_net="N0", power_net="N1"))
+            self.rules.update(engine=engine, clearance_mm=board["track_gap_mm"])
+            self.rules["classes"][0]["width_mm"] = board["track_mm"]["preferred"]
+            if engine == "hybrid":
+                self.rules["local_nets"] = ["N0", "N1"]
         if planes:
             self.rules["reference_check"] = dict(nets=["LINK", "RETURN"], ground_net="N0",
                                                  margin_mm=0.05, max_return_via_mm=1)
@@ -590,6 +661,13 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(report["initial_ratlines"], 4)
         self.assertEqual(report["ratlines"]["total"], 0)
         self.assertEqual(report["drc"]["state"], "passed")
+        if engine != "local":
+            self.assertNotIn("native_evidence", planned)
+            scope = set(spec["nets"]) - set(self.rules.get("local_nets", []))
+            self.assertEqual(set(planned["planned_mil"]["native"]["RoutingNets"]), scope)
+            evidence = report["native_evidence"]
+            self.assertEqual(evidence["job"]["state"], "completed")
+            self.assertEqual({t[0] for t in evidence["reopened"]["tracks"]}, scope)
         if paired:
             self.assertEqual(report["pair_measurements"], planned["pair_measurements"])
             pair, = report["pair_measurements"]
